@@ -7,7 +7,15 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import type { Entity, GameState } from './simulation';
-import { spinWheels } from './vehicle';
+import {
+  articulateWheels,
+  classifyWheels,
+  computeVehicleLightState,
+  createSuspensionPose,
+  stepSuspensionPose,
+  type SuspensionPose,
+  type WheelRig,
+} from './vehicle';
 import { carById, FACTORY, FINISH_PARAMS, type CarLook } from './cars';
 import { buildProceduralCarModel, isProceduralModelPath } from './car-models';
 import { applyRimDesignToCar } from './rim-designs';
@@ -80,9 +88,35 @@ export class GameRenderer {
   private entityMeshes = new Map<number, THREE.Group>();
   private exhausts: THREE.Mesh[] = [];
   private nozzles: THREE.Mesh[] = [];
-  private wheels: THREE.Object3D[] = [];
+  private wheelRig: WheelRig = {
+    frontLeft: null,
+    frontRight: null,
+    rearLeft: null,
+    rearRight: null,
+    all: [],
+  };
   private paints: THREE.MeshStandardMaterial[] = [];
   private rims: THREE.MeshStandardMaterial[] = [];
+  private playerBrakes: THREE.MeshStandardMaterial[] = [];
+  private playerHeads: THREE.MeshStandardMaterial[] = [];
+  private playerThrusterGlows: THREE.MeshStandardMaterial[] = [];
+  private suspension: SuspensionPose = createSuspensionPose();
+  private showroomSteer = 0;
+  private brakeCoreMat!: THREE.MeshBasicMaterial;
+  private brakeCoreMesh!: THREE.Mesh;
+  private brakeFlareMat!: THREE.MeshBasicMaterial;
+  private brakeFlareMesh!: THREE.Mesh;
+  private brakeRoadMat!: THREE.MeshBasicMaterial;
+  private brakePointLight!: THREE.PointLight;
+  private headlightBeamMat!: THREE.MeshBasicMaterial;
+  private headlightBeams!: THREE.Group;
+  private turnLeftGroup!: THREE.Group;
+  private turnRightGroup!: THREE.Group;
+  private activeWingRoot!: THREE.Group;
+  private activeWingBlade!: THREE.Group;
+  private activeWingBrakeMat!: THREE.MeshStandardMaterial;
+  private activeWingStruts: THREE.Mesh[] = [];
+  private tireBumpTexture: THREE.Texture | null = null;
   private shadow: THREE.Mesh;
   private shield: THREE.Mesh;
   private streaks: THREE.LineSegments;
@@ -251,6 +285,7 @@ export class GameRenderer {
     this.ownedRoots.add(this.car);
     this.player.add(this.car);
     this.player.add(this.buildThrusters());
+    this.player.add(this.buildPlayerEffects());
     this.scene.add(this.player);
     this.shadow = this.createShadow();
     this.scene.add(this.shadow);
@@ -304,21 +339,31 @@ export class GameRenderer {
       }
       this.player.remove(this.car);
       this.car = model;
-      this.wheels = [];
+      this.wheelRig = classifyWheels(this.car);
       const paintMaterials = new Set<THREE.MeshStandardMaterial>();
       const rimMaterials = new Set<THREE.MeshStandardMaterial>();
+      const brakeMaterials = new Set<THREE.MeshStandardMaterial>();
+      const headMaterials = new Set<THREE.MeshStandardMaterial>();
+      const thrusterMaterials = new Set<THREE.MeshStandardMaterial>();
       this.car.traverse((object) => {
-        if (/^Wheel(?:Front|Rear)[LR]$/i.test(object.name)) this.wheels.push(object);
         if (!(object instanceof THREE.Mesh)) return;
         const mats = Array.isArray(object.material) ? object.material : [object.material];
         for (const mat of mats) {
           if (!(mat instanceof THREE.MeshStandardMaterial)) continue;
           if (PAINT_MATERIAL.test(mat.name)) paintMaterials.add(mat);
           else if (RIM_MATERIAL.test(mat.name)) rimMaterials.add(mat);
+          if (/brake/i.test(mat.name)) brakeMaterials.add(mat);
+          if (/headlight/i.test(mat.name)) headMaterials.add(mat);
+          if (/thrusterglow/i.test(mat.name)) thrusterMaterials.add(mat);
         }
       });
       this.paints = [...paintMaterials];
       this.rims = [...rimMaterials];
+      this.playerBrakes = [...brakeMaterials];
+      this.playerHeads = [...headMaterials];
+      this.playerThrusterGlows = [...thrusterMaterials];
+      // Show the sculpted active carbon rear aero wing on models with the Roadster deck profile.
+      this.activeWingRoot.visible = path.includes('roadster.glb');
       this.applyLook();
       this.layoutThrusters(model.userData.thrusters as THREE.Vector3[] | undefined);
       this.player.add(this.car);
@@ -392,8 +437,11 @@ export class GameRenderer {
               mat.clearcoatRoughness = 0.06;
             }
           } else if (/^tire$/i.test(mat.name)) {
+            // Subtle micro-grain rubber texture so tyres read as real vulcanised rubber.
             mat.roughness = 0.88;
             mat.metalness = 0;
+            mat.bumpMap = this.createTireBumpTexture();
+            mat.bumpScale = 0.016;
           } else if (/^caliper$/i.test(mat.name)) {
             // Anodised performance crimson brake calipers gleaming through the alloy spokes.
             mat.color.set('#dc241c');
@@ -607,15 +655,34 @@ export class GameRenderer {
       this.bloom.threshold = 1.4;
       this.outdoorFog.color.copy(this.fogDay).lerp(this.fogNight, night);
     }
+
     updatePlayerPosition(this.player.position, state, dt);
+    this.suspension = stepSuspensionPose(
+      this.suspension,
+      {
+        menu,
+        braking: state.braking,
+        boosting: state.boosting,
+        steer: state.steer,
+        speed: state.speed,
+        y: state.y,
+        vy: state.vy,
+        time: this.elapsed,
+      },
+      dt,
+    );
+    if (moving) this.player.position.y += this.suspension.heave;
     const rollAngle = rollVisualAngle(state.rollDirection, state.roll, state.rollDuration);
     const lean = menu
       ? 0
       : THREE.MathUtils.clamp((state.lane * LANE_WIDTH - state.x) * -0.065, -0.18, 0.18);
-    this.player.rotation.z = rollAngle + lean + (menu ? 0 : state.rampBank);
+    this.player.rotation.z =
+      rollAngle + lean + (menu ? 0 : state.rampBank + this.suspension.roll);
     this.player.rotation.x = menu
       ? 0
-      : state.rampPitch + THREE.MathUtils.clamp(-state.vy * 0.014, -0.12, 0.2);
+      : state.rampPitch +
+        THREE.MathUtils.clamp(-state.vy * 0.014, -0.12, 0.2) +
+        this.suspension.pitch;
     if (menu) {
       // Drag to spin the car; it coasts, then the garage turntable takes over.
       if (!this.menuDragging) {
@@ -652,12 +719,66 @@ export class GameRenderer {
       flame.position.set(base.x, base.y, base.z + 0.85 * length);
       (flame.material as THREE.MeshBasicMaterial).opacity = fly ? 0.8 : 0.35;
     }
-    if (moving) spinWheels(this.wheels, dt * state.speed);
+    // Articulate front-wheel Ackermann steering, rolling spin, and airborne wheel droop.
+    const showroomTargetSteer = menu && garage && this.showroomFocus === 'wheels' ? 0.78 : 0;
+    this.showroomSteer +=
+      (showroomTargetSteer - this.showroomSteer) * (1 - Math.exp(-dt * 6));
+    if (moving) {
+      articulateWheels(this.wheelRig, dt * state.speed, state.steer, this.suspension.droop);
+    } else if (menu) {
+      articulateWheels(this.wheelRig, 0, this.showroomSteer, 0);
+    }
+
+    // Dynamic vehicle lighting: brake flare, crimson road bounce, turn signals, headlights & aero wing.
+    const lightState = computeVehicleLightState({
+      menu,
+      braking: state.braking,
+      boosting: state.boosting,
+      rocket: state.rocket > 0,
+      steer: state.steer,
+      night,
+      time: this.elapsed,
+    });
+    for (const mat of this.playerBrakes) mat.emissiveIntensity = lightState.brakeIntensity;
+    for (const mat of this.playerHeads) mat.emissiveIntensity = lightState.headlightIntensity;
+    for (const mat of this.playerThrusterGlows)
+      mat.emissiveIntensity = lightState.thrusterGlowIntensity;
+    const activeBrake = !menu && state.braking;
+    this.brakeCoreMesh.visible = activeBrake;
+    this.brakeCoreMat.opacity = activeBrake ? 0.96 : 0;
+    this.brakeFlareMesh.visible = !menu && lightState.brakeGlowOpacity > 0.04;
+    this.brakeFlareMat.opacity = lightState.brakeGlowOpacity;
+    const flareScale = activeBrake ? 1.55 : 0.65;
+    this.brakeFlareMesh.scale.set(flareScale, flareScale, 1);
+    this.brakeRoadMat.opacity = !menu && state.y < 0.8 ? lightState.brakeGlowOpacity * 0.95 : 0;
+    this.brakePointLight.intensity = menu ? 0 : lightState.brakeLightPower;
     if (inGarage) {
       // Plant the car cleanly on top of the motorized 3D Garage turntable deck.
       this.player.position.set(0, GARAGE_DIMENSIONS.turntableHeight, 0);
       this.garageShowroom.turntableSpinGroup.rotation.y = this.player.rotation.y;
     }
+    this.headlightBeamMat.opacity =
+      !inGarage && state.y < 1.2 ? lightState.headlightBeamOpacity : 0;
+    this.headlightBeams.visible = this.headlightBeamMat.opacity > 0.02;
+    this.turnLeftGroup.visible = lightState.leftSignal;
+    this.turnRightGroup.visible = lightState.rightSignal;
+
+    // Active carbon rear aero spoiler / airbrake deployment (stowed cleanly at normal cruise).
+    if (this.activeWingRoot.visible) {
+      const lift = this.suspension.wingDeploy * 0.16;
+      const deployed = lift > 0.014;
+      this.activeWingBlade.visible = deployed;
+      this.activeWingBlade.position.y = 0.925 + lift;
+      // Negative X lifts the trailing edge (+Z) upward into the airflow as an active airbrake.
+      this.activeWingBlade.rotation.x = -0.05 - this.suspension.wingTilt * 0.56;
+      this.activeWingBrakeMat.emissiveIntensity = activeBrake ? 8.5 : 0.25;
+      for (const strut of this.activeWingStruts) {
+        strut.visible = deployed;
+        strut.scale.y = Math.max(0.1, lift / 0.16);
+        strut.position.y = 0.905 + lift * 0.48;
+      }
+    }
+
     const groundShadowY = inGarage ? GARAGE_DIMENSIONS.turntableHeight + 0.008 : 0.018;
     this.shadow.position.set(this.player.position.x, groundShadowY, 0);
     const shadowScale = 1 + state.y * 0.07;
@@ -735,6 +856,8 @@ export class GameRenderer {
         this.targetAim,
       );
       const target = pose.position;
+      // Gently peek outside the turn so the steered front tyre and flank dynamics read clearly.
+      target.x -= state.steer * 0.65;
       const pos = this.camera.position;
       const ease = 1 - Math.exp(-dt * (this.lastStatus === 'menu' ? 3.5 : 5));
       if (pos.z < 2) {
@@ -1188,6 +1311,255 @@ export class GameRenderer {
     return group;
   }
 
+  private createTireBumpTexture(): THREE.Texture {
+    if (this.tireBumpTexture) return this.tireBumpTexture;
+    const c = document.createElement('canvas');
+    c.width = c.height = 128;
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#808080';
+    ctx.fillRect(0, 0, 128, 128);
+    // Circumferential tread grooves and micro rubber grain.
+    for (let y = 0; y < 128; y += 8) {
+      ctx.fillStyle = y % 16 === 0 ? '#505050' : '#969696';
+      ctx.fillRect(0, y, 128, 2);
+    }
+    let seed = 47;
+    for (let i = 0; i < 1800; i++) {
+      seed = (seed * 16807) % 2147483647;
+      const x = seed % 128;
+      seed = (seed * 16807) % 2147483647;
+      const y = seed % 128;
+      ctx.fillStyle = i % 2 ? 'rgba(20,20,20,0.35)' : 'rgba(235,235,235,0.25)';
+      ctx.fillRect(x, y, 2, 1);
+    }
+    const tex = new THREE.CanvasTexture(c);
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(4, 4);
+    this.tireBumpTexture = tex;
+    this.textures.add(tex);
+    return tex;
+  }
+
+  private createSoftGlowTexture(stretchX = 1): THREE.Texture {
+    const c = document.createElement('canvas');
+    c.width = 128;
+    c.height = 64;
+    const ctx = c.getContext('2d')!;
+    ctx.save();
+    ctx.translate(64, 32);
+    ctx.scale(stretchX, 1);
+    const grad = ctx.createRadialGradient(0, 0, 2, 0, 0, 32);
+    grad.addColorStop(0, 'rgba(255,255,255,1)');
+    grad.addColorStop(0.35, 'rgba(255,255,255,0.58)');
+    grad.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(-64, -32, 128, 64);
+    ctx.restore();
+    const tex = new THREE.CanvasTexture(c);
+    this.textures.add(tex);
+    return tex;
+  }
+
+  /** Rear brake glow bar + asphalt bounce, amber turn signals, headlight cones, and active airbrake wing. */
+  private buildPlayerEffects() {
+    const group = new THREE.Group();
+    const wideGlow = this.createSoftGlowTexture(1.9);
+    const radialGlow = this.createSoftGlowTexture(1.0);
+
+    // 1. Rear full-width brake light blazing core strip + wide crimson bloom halo.
+    this.brakeCoreMat = new THREE.MeshBasicMaterial({
+      color: '#ff341e',
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    this.brakeCoreMesh = new THREE.Mesh(new THREE.BoxGeometry(1.76, 0.052, 0.04), this.brakeCoreMat);
+    this.brakeCoreMesh.position.set(0, 0.84, 2.135);
+    this.brakeCoreMesh.visible = false;
+    group.add(this.brakeCoreMesh);
+
+    this.brakeFlareMat = new THREE.MeshBasicMaterial({
+      color: '#ff1e0e',
+      map: wideGlow,
+      transparent: true,
+      opacity: 0.12,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.brakeFlareMesh = new THREE.Mesh(new THREE.PlaneGeometry(2.15, 0.56), this.brakeFlareMat);
+    this.brakeFlareMesh.position.set(0, 0.84, 2.19);
+    group.add(this.brakeFlareMesh);
+
+    // 2. Crimson brake reflection pool on the asphalt behind the tail + dynamic rear PointLight.
+    this.brakeRoadMat = new THREE.MeshBasicMaterial({
+      color: '#ff1b0e',
+      map: radialGlow,
+      transparent: true,
+      opacity: 0.08,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const brakeRoad = new THREE.Mesh(new THREE.PlaneGeometry(4.2, 4.0), this.brakeRoadMat);
+    brakeRoad.rotation.x = -Math.PI / 2;
+    brakeRoad.position.set(0, 0.028, 3.05);
+    group.add(brakeRoad);
+
+    this.brakePointLight = new THREE.PointLight('#ff2212', 0.25, 10, 1.6);
+    this.brakePointLight.position.set(0, 0.82, 2.65);
+    group.add(this.brakePointLight);
+
+    // 3. Softly feathered LED headlight ground projection cones ahead of the nose (-Z).
+    this.headlightBeams = new THREE.Group();
+    const beamCanvas = document.createElement('canvas');
+    beamCanvas.width = 128;
+    beamCanvas.height = 256;
+    const bctx = beamCanvas.getContext('2d')!;
+    const bimg = bctx.createImageData(128, 256);
+    for (let y = 0; y < 256; y++) {
+      // v = 0 at the bumper (bottom of texture, y = 255), v = 1 far ahead (y = 0).
+      const v = 1 - y / 255;
+      // Smoothly widening cone half-width from 0.16 at bumper to 0.48 far ahead.
+      const halfWidth = 0.16 + v * 0.32;
+      // Longitudinal intensity: gentle entry right at bumper, peak near front, smooth fade forward.
+      const forwardFade = Math.pow(Math.max(0, 1 - v), 1.75) * Math.min(1, v * 14);
+      for (let x = 0; x < 128; x++) {
+        const u = (x / 127 - 0.5) * 2; // -1..1
+        const lateral = Math.max(0, 1 - Math.abs(u) / halfWidth);
+        const soft = lateral * lateral * (3 - 2 * lateral);
+        const alpha = Math.min(255, Math.round(forwardFade * soft * 220));
+        const idx = (y * 128 + x) * 4;
+        bimg.data[idx] = 242;
+        bimg.data[idx + 1] = 247;
+        bimg.data[idx + 2] = 255;
+        bimg.data[idx + 3] = alpha;
+      }
+    }
+    bctx.putImageData(bimg, 0, 0);
+    const beamTex = new THREE.CanvasTexture(beamCanvas);
+    this.textures.add(beamTex);
+    this.headlightBeamMat = new THREE.MeshBasicMaterial({
+      color: '#e8f1ff',
+      map: beamTex,
+      transparent: true,
+      opacity: 0.14,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    for (const side of [-1, 1]) {
+      const cone = new THREE.Mesh(new THREE.PlaneGeometry(3.2, 14.0), this.headlightBeamMat);
+      cone.rotation.x = -Math.PI / 2;
+      cone.position.set(side * 0.68, 0.032, -8.85);
+      this.headlightBeams.add(cone);
+    }
+    group.add(this.headlightBeams);
+
+    // 4. Amber directional turn signal corner LEDs (rear & front corners).
+    const signalMat = new THREE.MeshBasicMaterial({
+      color: '#ffaa18',
+      toneMapped: false,
+    });
+    const signalGeo = new THREE.BoxGeometry(0.22, 0.055, 0.06);
+    const signalHaloMat = new THREE.MeshBasicMaterial({
+      color: '#ff9810',
+      map: radialGlow,
+      transparent: true,
+      opacity: 0.85,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const signalHaloGeo = new THREE.PlaneGeometry(0.58, 0.34);
+    this.turnLeftGroup = new THREE.Group();
+    this.turnRightGroup = new THREE.Group();
+    for (const [side, container] of [
+      [-1, this.turnLeftGroup],
+      [1, this.turnRightGroup],
+    ] as const) {
+      // Rear corner turn signal (+Z is rear in player space).
+      const rearLed = new THREE.Mesh(signalGeo, signalMat);
+      rearLed.position.set(side * 0.83, 0.83, 2.14);
+      container.add(rearLed);
+      const rearHalo = new THREE.Mesh(signalHaloGeo, signalHaloMat);
+      rearHalo.position.set(side * 0.85, 0.83, 2.19);
+      container.add(rearHalo);
+      // Front fender corner indicator (-Z is nose in player space).
+      const frontLed = new THREE.Mesh(signalGeo, signalMat);
+      frontLed.position.set(side * 0.84, 0.5, -2.02);
+      container.add(frontLed);
+      const frontHalo = new THREE.Mesh(signalHaloGeo, signalHaloMat);
+      frontHalo.position.set(side * 0.88, 0.5, -2.06);
+      container.add(frontHalo);
+      container.visible = false;
+      group.add(container);
+    }
+
+    // 5. Active forged-carbon rear aero airbrake with sculpted endplates & center 3rd brake LED.
+    this.activeWingRoot = new THREE.Group();
+    const carbonMat = new THREE.MeshPhysicalMaterial({
+      color: '#111317',
+      metalness: 0.16,
+      roughness: 0.42,
+      clearcoat: 0.25,
+      clearcoatRoughness: 0.28,
+    });
+    const strutMat = new THREE.MeshStandardMaterial({
+      color: '#2d3238',
+      metalness: 0.9,
+      roughness: 0.24,
+    });
+    this.activeWingBrakeMat = new THREE.MeshStandardMaterial({
+      color: '#6b0a06',
+      emissive: '#ff1f0e',
+      emissiveIntensity: 0.25,
+      roughness: 0.2,
+    });
+    this.activeWingBlade = new THREE.Group();
+    const bladeShape = new THREE.Shape();
+    bladeShape.moveTo(-0.74, -0.095);
+    bladeShape.lineTo(0.74, -0.095);
+    bladeShape.quadraticCurveTo(0.76, 0, 0.72, 0.095);
+    bladeShape.lineTo(-0.72, 0.095);
+    bladeShape.quadraticCurveTo(-0.76, 0, -0.74, -0.095);
+    const bladeGeo = new THREE.ExtrudeGeometry(bladeShape, {
+      depth: 0.022,
+      bevelEnabled: true,
+      bevelThickness: 0.005,
+      bevelSize: 0.005,
+      bevelSegments: 2,
+    });
+    bladeGeo.rotateX(Math.PI / 2);
+    const bladeMesh = new THREE.Mesh(bladeGeo, carbonMat);
+    bladeMesh.castShadow = true;
+    this.activeWingBlade.add(bladeMesh);
+    // Subtle aero endplates and trailing-edge center high-mount LED brake bar (CHMSL).
+    const endplateGeo = new THREE.BoxGeometry(0.022, 0.055, 0.2);
+    for (const side of [-1, 1]) {
+      const endplate = new THREE.Mesh(endplateGeo, carbonMat);
+      endplate.position.set(side * 0.75, -0.01, 0);
+      this.activeWingBlade.add(endplate);
+    }
+    const chmsl = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.026, 0.022), this.activeWingBrakeMat);
+    chmsl.position.set(0, -0.008, 0.096);
+    this.activeWingBlade.add(chmsl);
+    this.activeWingBlade.position.set(0, 0.935, 1.98);
+    this.activeWingBlade.visible = false;
+    this.activeWingRoot.add(this.activeWingBlade);
+    const strutGeo = new THREE.BoxGeometry(0.036, 0.17, 0.07);
+    this.activeWingStruts = [];
+    for (const x of [-0.46, 0.46]) {
+      const strut = new THREE.Mesh(strutGeo, strutMat);
+      strut.position.set(x, 0.92, 1.98);
+      strut.visible = false;
+      this.activeWingStruts.push(strut);
+      this.activeWingRoot.add(strut);
+    }
+    group.add(this.activeWingRoot);
+
+    return group;
+  }
+
   private syncEntities(entities: Entity[], dt: number, time: number) {
     this.entityIds.clear();
     for (const entity of entities) this.entityIds.add(entity.id);
@@ -1240,8 +1612,12 @@ export class GameRenderer {
       if (lights)
         updateTrafficLights(lights, { signal: pose.signal, braking: entity.braking }, time);
       if (entity.kind === 'traffic') {
+        group.rotation.order = 'XYZ';
         animateTrafficVehicle(group, time, entity.speed ?? spec.cruiseSpeed, pose.steer);
         group.rotation.y = pose.heading;
+        group.rotation.z = 0;
+        const targetPitch = entity.braking ? -0.042 : 0;
+        group.rotation.x += (targetPitch - group.rotation.x) * Math.min(1, dt * 8);
       }
       if (entity.kind === 'pickup') {
         group.position.y += Math.sin(this.elapsed * 3 + entity.id) * 0.16;
@@ -1376,20 +1752,44 @@ export class GameRenderer {
   }
   private createShadow() {
     const c = document.createElement('canvas');
-    c.width = c.height = 128;
+    c.width = 128;
+    c.height = 192;
     const ctx = c.getContext('2d')!;
-    const gradient = ctx.createRadialGradient(64, 64, 8, 64, 64, 64);
-    gradient.addColorStop(0, 'rgba(0,0,0,1)');
-    gradient.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = gradient;
-    ctx.fillRect(0, 0, 128, 128);
+    // Soft ambient outer penumbra.
+    ctx.save();
+    ctx.translate(64, 96);
+    ctx.scale(1, 1.45);
+    const outer = ctx.createRadialGradient(0, 0, 14, 0, 0, 62);
+    outer.addColorStop(0, 'rgba(0,0,0,0.88)');
+    outer.addColorStop(0.55, 'rgba(0,0,0,0.52)');
+    outer.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = outer;
+    ctx.fillRect(-64, -64, 128, 128);
+    ctx.restore();
+    // Dense under-chassis occlusion footprint + 4 tyre contact patches.
+    ctx.fillStyle = 'rgba(0,0,0,0.75)';
+    ctx.beginPath();
+    ctx.roundRect(30, 32, 68, 128, 22);
+    ctx.fill();
+    for (const [tx, ty] of [
+      [34, 52],
+      [94, 52],
+      [34, 140],
+      [94, 140],
+    ]) {
+      const patch = ctx.createRadialGradient(tx, ty, 2, tx, ty, 16);
+      patch.addColorStop(0, 'rgba(0,0,0,0.95)');
+      patch.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = patch;
+      ctx.fillRect(tx - 16, ty - 16, 32, 32);
+    }
     const mesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(4.5, 6.5),
+      new THREE.PlaneGeometry(3.8, 5.9),
       new THREE.MeshBasicMaterial({
         map: new THREE.CanvasTexture(c),
         transparent: true,
         depthWrite: false,
-        opacity: 0.55,
+        opacity: 0.84,
       }),
     );
     mesh.rotation.x = -Math.PI / 2;
@@ -1451,6 +1851,7 @@ export class GameRenderer {
     this.billboardTextures.clear();
     this.gantryTexture = null;
     this.asphalt = null;
+    this.tireBumpTexture = null;
     this.ownedRoots.clear();
     this.textures.clear();
   }
