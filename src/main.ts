@@ -22,11 +22,20 @@ import {
 } from './game/run-settings';
 import { recordRun, runRecordFor, sanitizeRunRecords, type RunRecords } from './game/run-records';
 import {
+  bodyStateFor,
+  garageFocusForDrawer,
+  panelVisibility,
+  toggleGarageDrawer,
+  type GarageDrawer,
+  type MenuPanel,
+} from './game/menu-layout';
+import {
   BODY_COLORS,
   CARS,
   FACTORY,
   FINISHES,
   RIM_COLORS,
+  RIM_DESIGNS,
   STAT_ROWS,
   adjacentCar,
   carById,
@@ -34,12 +43,15 @@ import {
   isDefaultLook,
   litSegments,
   lookSummary,
+  rimDesignLabel,
   sanitizeLook,
   shownBody,
   statFraction,
   type CarId,
   type CarLook,
   type CarSpec,
+  type PaintFinish,
+  type RimDesign,
 } from './game/cars';
 
 const icons: Record<string, string> = {
@@ -57,6 +69,7 @@ const icons: Record<string, string> = {
   roll: '<path d="M20 8a8 8 0 1 0 0 8M20 3v5h-5"/>',
   shield: '<path d="m12 3 8 3v6c0 4-8 9-8 9s-8-5-8-9V6z"/>',
   roller: '<path d="M4 4h13v5H4zM17 6.5h3v5.5h-9v2.5M10 14.5h2V21h-2z"/>',
+  wheel: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/><path d="M12 3v6M12 15v6M3 12h6M15 12h6"/>',
   down: '<path d="m6 9 6 6 6-6"/>',
   reset: '<path d="M4 12a8 8 0 1 0 2.4-5.7M4 4v4.5h4.5"/>',
   spin: '<path d="M8 16.4C4.9 15.7 3 14 3 12c0-2.5 4-4.5 9-4.5s9 2 9 4.5c0 2.2-3.2 4-7.5 4.4M11 14l3 2.5-3 2.5"/>',
@@ -65,18 +78,8 @@ const icon = (name: string) =>
   `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] ?? icons.arrow}</svg>`;
 const brand = `<span class="brand-symbol"><i></i><i></i></span><span class="brand-word">ROASTER<span>SIM</span></span>`;
 
-/* Showroom building blocks (class badges, stars, cards, swatches and stat bars). */
+/* Garage building blocks (class badges, stars, cards, swatches and stat bars). */
 const SEGMENTS = 12;
-const QUICK_PAINTS = [
-  FACTORY,
-  '#e9e6e0',
-  '#d7ed65',
-  '#0e0f11',
-  '#b3121f',
-  '#f2a71b',
-  '#1f9aa6',
-  '#2448c8',
-];
 const BODY_SWATCHES = [{ name: 'Factory', hex: FACTORY }, ...BODY_COLORS];
 const tierBadge = (tier: string) =>
   `<span class="tier-badge" data-tier="${tier}" aria-hidden="true"><b>${tier}</b></span>`;
@@ -91,6 +94,22 @@ const carCard = (car: CarSpec, index: number) =>
     <span class="card-meta"><span>${car.trim}</span><b><small>RANK</small>${car.rating}</b></span>
     <span class="card-index" aria-hidden="true">${String(index + 1).padStart(2, '0')}</span>
     <span class="card-load" aria-hidden="true"></span>
+  </button>`;
+const rimDesignSvg: Record<RimDesign, string> = {
+  stock:
+    '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/><path d="M12 3v6M12 15v6M4.2 7.5l5.2 3M14.6 13.5l5.2 3M19.8 7.5l-5.2 3M9.4 13.5l-5.2 3"/>',
+  mesh: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.6"/><path d="M12 9.4V6.6M12 6.6 9.2 3.5M12 6.6l2.8-3.1M14.5 11.2l2.6-.9M17.1 10.3l3.6-1.9M17.1 10.3l3.1 3.3M13.5 14.1l1.7 2.3M15.2 16.4l3.5 2M15.2 16.4l-1.5 4M10.5 14.1l-1.7 2.3M8.8 16.4l1.5 4M8.8 16.4l-3.5 2M9.5 11.2l-2.6-.9M6.9 10.3l-3.1 3.3M6.9 10.3 3.3 8.4"/>',
+  turbine:
+    '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.4"/><path d="M12 9.6C13.5 7 15.5 5 18 4.6M14.2 10.8C17 10.5 19.5 11.5 20.8 13.8M14 13.4C15.5 16 15.2 18.5 13.4 20.6M11.6 14.4C9.5 16.5 7 17.6 4.6 17M9.7 12.6C7 12.8 4.6 11.4 3.4 9M10.4 10C9.4 7.4 10 4.8 12.2 3.2"/>',
+  'five-star':
+    '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/><path d="M12 3v6.5M20.5 9.2l-6.2 2M17.3 19.3l-3.8-5.3M6.7 19.3l3.8-5.3M3.5 9.2l6.2 2"/>',
+  aerodisc:
+    '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="6.2"/><polygon points="12,9.2 14.4,10.6 14.4,13.4 12,14.8 9.6,13.4 9.6,10.6"/><path d="M12 3v2.8M12 18.2V21M3 12h2.8M18.2 12H21M5.6 5.6l2 2M16.4 16.4l2 2M18.4 5.6l-2 2M7.6 16.4l-2 2"/>',
+};
+const rimDesignCard = ({ id, label, subtitle }: (typeof RIM_DESIGNS)[number]) =>
+  `<button class="rim-design-card" role="radio" aria-checked="false" tabindex="-1" data-rim-design="${id}">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${rimDesignSvg[id]}</svg>
+    <span class="rim-design-copy"><b>${label}</b><small>${subtitle}</small></span>
   </button>`;
 const swatch = (kind: 'body' | 'rim', { name, hex }: { name: string; hex: string }) =>
   `<button class="swatch${hex === FACTORY ? ' swatch-factory' : ''}" role="radio" aria-checked="false" tabindex="-1" data-${kind}="${hex}"${hex === FACTORY ? '' : ` style="--paint:${hex}"`} aria-label="${hex === FACTORY ? (kind === 'rim' ? 'Factory rims' : 'Factory colour') : name}" title="${name}"></button>`;
@@ -157,9 +176,9 @@ document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
   <header class="site-header">
     <button class="brand" id="brand" aria-label="Roaster Sim home">${brand}</button>
     <nav class="main-nav" aria-label="Main navigation">
-      <button class="nav-link active" data-panel="drive">THE DRIVE<span>01</span></button>
-      <button class="nav-link" data-panel="garage">GARAGE<span>02</span></button>
-      <button class="nav-link" data-open="help">HOW TO PLAY<span>03</span></button>
+      <button class="nav-link active" data-panel="drive">THE DRIVE</button>
+      <button class="nav-link" data-panel="garage">GARAGE</button>
+      <button class="nav-link" data-open="help">HOW TO PLAY</button>
     </nav>
     <div class="header-actions">
       <button class="icon-button" id="sound" aria-label="Mute sound" title="Sound (M)">${icon('sound')}</button>
@@ -171,54 +190,80 @@ document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
 
   <main class="menu-content" id="menu-content">
     <section class="hero" id="drive-panel" aria-labelledby="hero-title">
-      <div class="eyebrow"><span class="status-dot"></span> ALL ELECTRIC. ALL ADRENALINE.</div>
       <h1 id="hero-title">THE ROAD<br>IS <em>OPTIONAL.</em></h1>
-      <p class="hero-copy">Gridlock ends where you take off.<br>Find your gap. Hit the thrusters. Own the sky.</p>
-      <button class="primary-button start-button" id="start"><span>LET’S DRIVE</span>${icon('arrow')}</button>
-      <div class="start-hint"><kbd>SPACE</kbd><span>TO IGNITE YOUR RUN</span><span class="hint-line"></span></div>
-      <button class="selected-run" id="run-profile" aria-label="Change road mode and difficulty"><span>YOUR RUN</span><b id="menu-run-label"></b>${icon('settings')}</button>
-      <div class="record-strip">
-        <div><span class="micro-label">PERSONAL BEST</span><strong id="menu-best">000000</strong><span class="stat-unit">PTS</span></div>
-        <div><span class="micro-label">FURTHEST RUN</span><strong id="menu-distance">0.00</strong><span class="stat-unit">KM</span></div>
+      <p class="hero-copy">Find your gap. Hit the thrusters. Own the sky.</p>
+      <div class="hero-actions">
+        <button class="primary-button start-button" id="start" data-start="true"><span>LET’S DRIVE</span>${icon('arrow')}</button>
+        <button class="hero-garage-button" id="open-garage" type="button"><span>GARAGE</span>${icon('roller')}</button>
+      </div>
+      <button class="selected-run" id="run-profile" aria-label="Change road mode and difficulty"><span>ROAD</span><b id="menu-run-label"></b>${icon('settings')}</button>
+      <div class="record-strip" aria-label="Personal best">
+        <span class="record-item"><span class="micro-label-inline">BEST</span><strong id="menu-best">000000</strong><span class="stat-unit">PTS</span></span>
+        <span class="record-sep" aria-hidden="true">·</span>
+        <span class="record-item"><strong id="menu-distance">0.00</strong><span class="stat-unit">KM</span></span>
       </div>
     </section>
 
-    <section class="garage-panel paint-shop" id="garage-panel" hidden aria-labelledby="garage-title">
-      <div class="eyebrow"><span class="status-dot"></span> PAINT SHOP <span class="eyebrow-car" id="shop-car">/ ROADSTER</span></div>
-      <h1 id="garage-title">MAKE IT <em>YOURS.</em></h1>
-      <div class="shop-body">
-        <div class="shop-spec"><span class="micro-label" id="shop-spec-label">CURRENT SPEC</span><strong id="shop-summary">FACTORY SPEC</strong><span class="shop-rim" id="shop-rim">RIMS · FACTORY</span></div>
-        <div class="shop-tabs" role="tablist" aria-label="Paint category">
-          <button class="shop-tab" role="tab" id="tab-body" data-tab="body" aria-selected="true" aria-controls="pane-body"><span id="tab-body-label">BODY</span></button>
-          <button class="shop-tab" role="tab" id="tab-rims" data-tab="rims" aria-selected="false" aria-controls="pane-rims" tabindex="-1"><span>RIMS</span></button>
+    <section class="garage-panel paint-shop" id="garage-panel" hidden aria-label="Garage customization">
+      <div class="garage-toolbar" role="toolbar" aria-label="Customize vehicle">
+        <button class="garage-toggle" id="toggle-paint" type="button" data-drawer-toggle="paint" aria-expanded="false" aria-controls="shop-drawer">
+          ${icon('roller')}
+          <span class="toggle-copy"><b id="toggle-paint-label">PAINT</b><small id="toggle-paint-sub">FACTORY</small></span>
+          <i class="toggle-chip toggle-chip-body" aria-hidden="true"></i>
+        </button>
+        <button class="garage-toggle" id="toggle-rims" type="button" data-drawer-toggle="rims" aria-expanded="false" aria-controls="shop-drawer">
+          ${icon('wheel')}
+          <span class="toggle-copy"><b>RIMS</b><small id="toggle-rim-sub">FACTORY</small></span>
+          <i class="toggle-chip toggle-chip-rim" aria-hidden="true"></i>
+        </button>
+        <button class="primary-button garage-drive-btn" id="garage-start" type="button"><span>DRIVE</span>${icon('arrow')}</button>
+      </div>
+      <div class="shop-drawer" id="shop-drawer" hidden>
+        <div class="shop-drawer-head">
+          <div class="shop-drawer-meta">
+            <span class="eyebrow">GARAGE <span class="eyebrow-car" id="shop-car">/ ROADSTER</span></span>
+            <span class="micro-label" id="shop-spec-label">CURRENT SPEC</span>
+            <strong id="shop-summary">FACTORY SPEC</strong>
+            <span class="shop-rim" id="shop-rim">RIMS · FACTORY</span>
+          </div>
+          <button class="icon-button shop-close" id="shop-close" type="button" aria-label="Close customization">${icon('close')}</button>
         </div>
         <div class="shop-panes">
-        <div class="shop-pane" role="tabpanel" id="pane-body" aria-labelledby="tab-body">
-          <div class="shop-field"><span class="micro-label" id="finish-label">FINISH <b id="finish-name">FACTORY</b></span>
-            <div class="finish-chips" role="radiogroup" aria-labelledby="finish-label">${FINISHES.map(({ id, label }) => `<button class="finish-chip" role="radio" aria-checked="false" tabindex="-1" data-finish="${id}"><i class="finish-preview" aria-hidden="true"></i><span>${label}</span></button>`).join('')}</div>
+          <div class="shop-pane" id="pane-body" hidden>
+            <div class="shop-field">
+              <label class="micro-label" id="finish-label" for="finish-select">PAINT FINISH <b id="finish-name">FACTORY</b></label>
+              <div class="finish-dropdown-wrap">
+                <i class="finish-preview finish-dropdown-preview" id="finish-preview-dot" aria-hidden="true"></i>
+                <select class="finish-select" id="finish-select" aria-labelledby="finish-label">
+                  ${FINISHES.map(({ id, label }) => `<option value="${id}">${label}</option>`).join('')}
+                </select>
+                <span class="finish-select-chevron" aria-hidden="true">${icon('down')}</span>
+              </div>
+            </div>
+            <div class="shop-field"><span class="micro-label" id="body-label"><span id="body-kind">COLOUR</span> <b id="body-name">FACTORY</b></span>
+              <div class="swatches swatch-grid" role="radiogroup" aria-labelledby="body-label">${BODY_SWATCHES.map((item) => swatch('body', item)).join('')}</div>
+              <p class="shop-note" id="tint-note" hidden>RUSH ORIGINAL WEARS A BAKED LIVERY. COLOURS TINT IT RATHER THAN REPAINT IT.</p>
+            </div>
           </div>
-          <div class="shop-field"><span class="micro-label" id="body-label"><span id="body-kind">COLOUR</span> <b id="body-name">FACTORY</b></span>
-            <div class="swatches swatch-grid" role="radiogroup" aria-labelledby="body-label">${BODY_SWATCHES.map((item) => swatch('body', item)).join('')}</div>
-            <p class="shop-note" id="tint-note" hidden>RUSH ORIGINAL WEARS A BAKED LIVERY. COLOURS TINT IT RATHER THAN REPAINT IT.</p>
+          <div class="shop-pane" id="pane-rims" hidden>
+            <div class="shop-field"><span class="micro-label" id="rim-design-label">RIM DESIGN <b id="rim-design-name">FACTORY</b></span>
+              <div class="rim-design-grid" id="rim-designs" role="radiogroup" aria-labelledby="rim-design-label">${RIM_DESIGNS.map(rimDesignCard).join('')}</div>
+            </div>
+            <div class="shop-field"><span class="micro-label" id="rim-label">RIM COLOUR <b id="rim-name">FACTORY</b></span>
+              <div class="swatches swatch-grid" id="rim-swatches" role="radiogroup" aria-labelledby="rim-label" aria-describedby="rim-note">${RIM_COLORS.map((item) => swatch('rim', item)).join('')}</div>
+              <p class="shop-note" id="rim-note" hidden></p>
+            </div>
           </div>
-        </div>
-        <div class="shop-pane" role="tabpanel" id="pane-rims" aria-labelledby="tab-rims" hidden>
-          <div class="shop-field"><span class="micro-label" id="rim-label">RIM COLOUR <b id="rim-name">FACTORY</b></span>
-            <div class="swatches swatch-grid" id="rim-swatches" role="radiogroup" aria-labelledby="rim-label" aria-describedby="rim-note">${RIM_COLORS.map((item) => swatch('rim', item)).join('')}</div>
-            <p class="shop-note" id="rim-note" hidden></p>
-          </div>
-        </div>
         </div>
         <div class="shop-actions">
-          <button class="ghost-button" id="paint-reset" title="Back to the showroom spec">${icon('reset')}<span>RESET PAINT</span></button>
-          <button class="primary-button" id="garage-start"><span>TAKE IT FOR A DRIVE</span>${icon('arrow')}</button>
+          <button class="ghost-button" id="paint-reset" type="button" title="Back to the showroom spec">${icon('reset')}<span>RESET PAINT</span></button>
         </div>
       </div>
     </section>
   </main>
 
   <div class="stage-loader" aria-hidden="true"><span>LOADING <b id="stage-loader-name">ROADSTER</b></span><i></i></div>
-  <aside class="car-info" id="car-info" aria-labelledby="ci-name">
+  <aside class="car-info" id="car-info" hidden aria-labelledby="ci-name">
     <div class="ci-head"><span id="ci-tier">${tierBadge('S')}</span><span class="ci-class" id="ci-class">CLASS S</span><span id="ci-stars">${stars(5)}</span><span class="sr-only" id="ci-stars-text"></span></div>
     <h2 class="car-name" id="ci-name"><span>ROADSTER</span></h2>
     <p class="ci-trim"><b id="ci-trim">2026 · THRUST</b><span id="ci-tagline"></span></p>
@@ -229,16 +274,9 @@ document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
     </div>
   </aside>
 
-  <section class="showroom-dock" id="showroom-dock" aria-label="Showroom">
-    <div class="dock-paint" id="dock-paint">
-      <div class="dock-label"><span class="micro-label" id="quick-paint-label">QUICK PAINT</span><b id="quick-paint-name">FACTORY</b></div>
-      <div class="dock-paint-row">
-        <div class="swatches quick-swatches" role="radiogroup" aria-labelledby="quick-paint-label">${QUICK_PAINTS.map((hex) => swatch('body', { name: colorName(hex), hex })).join('')}</div>
-        <button class="skew-button" id="customize"><span>${icon('roller')}<span class="skew-label">CUSTOMIZE</span></span></button>
-      </div>
-    </div>
+  <section class="showroom-dock" id="showroom-dock" hidden aria-label="Car selection">
     <div class="dock-garage">
-      <div class="dock-label"><span class="micro-label" id="garage-label">SHOWROOM <span>/ ${String(CARS.length).padStart(2, '0')} MACHINES</span></span><span class="dock-status" id="dock-status" aria-hidden="true"></span><span class="spin-hint">${icon('spin')}<span>DRAG THE CAR TO SPIN IT</span></span></div>
+      <div class="dock-label"><span class="micro-label" id="garage-label">VEHICLES <span>/ ${String(CARS.length).padStart(2, '0')} MACHINES</span></span><span class="dock-status" id="dock-status" aria-hidden="true"></span><span class="spin-hint">${icon('spin')}<span>DRAG TO SPIN</span></span></div>
       <div class="carousel">
         <button class="carousel-arrow" id="car-prev" aria-label="Previous car">${icon('left')}</button>
         <div class="carousel-track" id="car-track" role="radiogroup" aria-labelledby="garage-label">${CARS.map(carCard).join('')}</div>
@@ -247,7 +285,15 @@ document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
     </div>
     <p class="sr-only" id="car-live" role="status" aria-live="polite"></p>
   </section>
-  <footer class="site-footer" id="site-footer"><span><i class="tiny-dot"></i> <span id="systems">SYSTEMS ONLINE</span></span><span class="controls-preview"><span><kbd>A</kbd><kbd>D</kbd> STEER</span><span><kbd>SPACE</kbd> FLY</span><span><kbd>Q</kbd><kbd>E</kbd> AIR ROLL</span><span><kbd>SHIFT</kbd> BOOST</span></span><span>VOL. 01 <i class="footer-cross">＋</i></span></footer>
+  <div class="landing-hint" id="landing-hint" aria-label="Controls">
+    <span><kbd>A</kbd><kbd>D</kbd> STEER</span>
+    <span class="hint-sep" aria-hidden="true">·</span>
+    <span><kbd>S</kbd> BRAKE / DIVE</span>
+    <span class="hint-sep" aria-hidden="true">·</span>
+    <span><kbd>SPACE</kbd> FLY</span>
+    <span class="hint-sep" aria-hidden="true">·</span>
+    <span><kbd>SHIFT</kbd> BOOST</span>
+  </div>
 
   <section class="game-hud" id="hud" hidden aria-label="Game status">
     <div class="hud-score"><span class="micro-label">SCORE</span><strong id="score">000000</strong><div><span id="distance">0.00 KM</span><span class="hud-bolts">${icon('bolt')}<b id="bolts">0</b></span></div></div>
@@ -257,19 +303,19 @@ document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
     <div class="event-toast" id="event-toast" role="status"></div>
     <div class="pickup-effects" id="pickup-effects"></div>
     <div class="bottom-hud"><div class="speed-display"><strong id="speed">158</strong><div><span>KM/H</span><b id="drive-mode">ELECTRIC DRIVE</b></div><div class="speed-bars">${'<i></i>'.repeat(16)}</div></div><div class="air-display"><div><span>${icon('up')} THRUSTER ENERGY</span><strong id="air-number">100<span>%</span></strong></div><div class="air-track"><i id="air-fill"></i></div><p><kbd>SPACE</kbd> HOLD TO FLY <span id="altitude">GROUND LEVEL</span></p></div></div>
-    <div class="game-key-hint"><kbd>W</kbd> BOOST <span>/</span> <kbd>S</kbd> DIVE <span>/</span> <kbd>Q</kbd> <kbd>E</kbd> AIR ROLL</div>
+    <div class="game-key-hint"><kbd>W</kbd> BOOST <span>/</span> <kbd>S</kbd> BRAKE · DIVE <span>/</span> <kbd>Q</kbd> <kbd>E</kbd> AIR ROLL</div>
   </section>
 
   <div class="touch-controls" id="touch-controls" hidden>
     <div class="touch-steering"><button data-control="left" aria-label="Steer left">${icon('left')}</button><button data-control="right" aria-label="Steer right">${icon('right')}</button></div>
-    <div class="touch-actions"><button data-control="rollLeft" aria-label="Roll left">${icon('roll')}<span>ROLL L</span></button><button data-control="dive" aria-label="Dive">${icon('up')}<span>DIVE</span></button><button data-control="rollRight" aria-label="Roll right">${icon('roll')}<span>ROLL R</span></button><button class="touch-fly" data-control="fly" aria-label="Hold to fly">${icon('up')}<span>FLY</span></button><button data-control="accelerate" aria-label="Boost">${icon('bolt')}<span>BOOST</span></button></div>
+    <div class="touch-actions"><button data-control="rollLeft" aria-label="Roll left">${icon('roll')}<span>ROLL L</span></button><button data-control="dive" aria-label="Brake or dive">${icon('down')}<span>BRAKE</span></button><button data-control="rollRight" aria-label="Roll right">${icon('roll')}<span>ROLL R</span></button><button class="touch-fly" data-control="fly" aria-label="Hold to fly">${icon('up')}<span>FLY</span></button><button data-control="accelerate" aria-label="Boost">${icon('bolt')}<span>BOOST</span></button></div>
   </div>
   <div class="impact-flash" id="impact-flash" aria-hidden="true"></div>
 
   <dialog id="help-dialog" class="panel-dialog help-dialog">
     <button class="dialog-close icon-button" aria-label="Close how to play">${icon('close')}</button>
     <div class="eyebrow">DRIVER’S MANUAL / 01</div><h2>NO TRAFFIC.<br><em>JUST POSSIBILITIES.</em></h2><p class="dialog-intro">Go further. Get closer. Take the scenic route above it all.</p>
-    <div class="manual-grid"><div><span>01</span><h3>FIND YOUR LINE</h3><p>Use <kbd>A</kbd> <kbd>D</kbd> or arrow keys to move between the lanes on your selected road. Hold <kbd>W</kbd> or <kbd>SHIFT</kbd> for a boost.</p></div><div><span>02</span><h3>LEAVE THE ROAD</h3><p>Tap <kbd>SPACE</kbd> to hop. Hold it to fly. Release to descend, or hold <kbd>S</kbd> to dive. Energy refills on the ground.</p></div><div><span>03</span><h3>MAKE IT A CLOSE CALL</h3><p><kbd>Q</kbd> <kbd>E</kbd> barrel roll through danger while airborne. Chain near misses and collect bolts to build your score.</p></div><div><span>04</span><h3>GO THE EXTRA MILE</h3><p>Collect air, shields, magnets, double points and rockets. Choose Normal, Two-way or Opposite roads and Easy, Medium or Hard in run setup. Watch for flying barricades and their downward boosters.</p></div></div>
+    <div class="manual-grid"><div><span>01</span><h3>FIND YOUR LINE</h3><p>Use <kbd>A</kbd> <kbd>D</kbd> or arrow keys to steer across lanes. Hold <kbd>W</kbd> or <kbd>SHIFT</kbd> to boost, and hold <kbd>S</kbd> or <kbd>↓</kbd> to brake on the road.</p></div><div><span>02</span><h3>LEAVE THE ROAD</h3><p>Tap <kbd>SPACE</kbd> to hop. Hold it to fly. Release to descend, or hold <kbd>S</kbd> to air-brake and dive. Energy refills on the ground.</p></div><div><span>03</span><h3>MAKE IT A CLOSE CALL</h3><p><kbd>Q</kbd> <kbd>E</kbd> barrel roll through danger while airborne. Chain near misses and collect bolts to build your score.</p></div><div><span>04</span><h3>GO THE EXTRA MILE</h3><p>Collect air, shields, magnets, double points and rockets. Choose Normal, Two-way or Opposite roads and Easy, Medium or Hard in run setup. Watch for flying barricades and their downward boosters.</p></div></div>
     <p class="gesture-help">ON TOUCH: swipe to steer, hold the scene to fly, swipe down to dive, and double-tap in the air to barrel roll. The on-screen buttons work together, too.</p>
     <div class="manual-note"><span>${icon('shield')} AIR ROLL = BRIEF COLLISION PROTECTION</span><span><kbd>ESC</kbd> PAUSE &nbsp; <kbd>M</kbd> SOUND</span></div>
     <button class="primary-button dialog-close"><span>GOT IT. LET’S GO.</span>${icon('arrow')}</button>
@@ -366,9 +412,10 @@ const speak = (name: string, force = false) => {
 const keys = new Set<string>();
 const pointers = new Map<number, keyof Controls>();
 const gestures = new GestureInput();
-let panel: 'drive' | 'garage' = 'drive';
+let panel: MenuPanel = 'drive';
+let garageDrawer: GarageDrawer = 'none';
 /** The menu panel a run was launched from, restored when the driver heads back. */
-let runPanel: 'drive' | 'garage' = 'drive';
+let runPanel: MenuPanel = 'drive';
 let lastStatus = sim.state.status;
 let toastUntil = 0;
 let resultTimeout: ReturnType<typeof setTimeout> | undefined;
@@ -534,23 +581,36 @@ function refreshShowroom() {
     $('#car-info').classList.add('swap');
     infoCar = car.id;
   }
-  // Paint: quick swatches, the paint shop grid, finish chips and rims.
+  // Paint: body swatches, finish dropdown, rim designs and rim colours.
   document
     .querySelectorAll<HTMLElement>('.swatches[role="radiogroup"]:not(#rim-swatches)')
     .forEach((group) => syncRadios(group, (el) => sameColor(el.dataset.body, look.body)));
-  syncRadios($('.finish-chips'), (el) => el.dataset.finish === look.finish);
+  const finishSelect = $<HTMLSelectElement>('#finish-select');
+  if (finishSelect.value !== look.finish) finishSelect.value = look.finish;
+  $('#finish-preview-dot').dataset.finish = look.finish;
+  const activeRimDesign = look.rimDesign ?? 'stock';
+  syncRadios($('#rim-designs'), (el) => el.dataset.rimDesign === activeRimDesign);
   syncRadios($('#rim-swatches'), (el) => sameColor(el.dataset.rim, look.rim));
   const bodyName = colorName(look.body).toUpperCase();
   const finish = FINISHES.find(({ id }) => id === look.finish)!;
+  const rimStyleName = rimDesignLabel(activeRimDesign);
   // Paint picked while the next car is still on its way lands with it, so say so.
   const pending = loadingCar === car.id && shownCar !== null;
-  $('#quick-paint-name').textContent = pending ? `${bodyName} · ON ARRIVAL` : bodyName;
   $('#body-name').textContent = bodyName;
   $('#finish-name').textContent = finish.label;
+  $('#rim-design-name').textContent = rimStyleName;
   $('#rim-name').textContent = car.rims ? colorName(look.rim, RIM_COLORS).toUpperCase() : 'N/A';
-  // Swatches, finish previews and the spec chip show the car's own paint for Factory.
+  // Swatches, finish previews and toolbar chips show the car's live body & rim finish.
+  const rimColorLabel = car.rims ? colorName(look.rim, RIM_COLORS).toUpperCase() : 'BAKED';
+  const rimSummary =
+    activeRimDesign === 'stock' ? rimColorLabel : `${rimStyleName} · ${rimColorLabel}`;
   document.body.style.setProperty('--factory', car.factoryHex);
-  $('.paint-shop').style.setProperty('--paint', shownBody(look, car));
+  const paintShop = $('.paint-shop');
+  paintShop.style.setProperty('--paint', shownBody(look, car));
+  paintShop.style.setProperty('--rim-paint', look.rim === FACTORY ? '#b8bec8' : look.rim);
+  $('#toggle-paint-label').textContent = car.tintOnly ? 'TINT' : 'PAINT';
+  $('#toggle-paint-sub').textContent = `${bodyName} · ${finish.label}`;
+  $('#toggle-rim-sub').textContent = rimSummary;
   $('#shop-car').textContent = `/ ${car.name} ${car.trim}`;
   $('#shop-summary').textContent = lookSummary(look);
   $('#shop-spec-label').textContent = pending
@@ -558,10 +618,7 @@ function refreshShowroom() {
     : car.tintOnly
       ? 'CURRENT TINT'
       : 'CURRENT SPEC';
-  $('#shop-rim').textContent = car.rims
-    ? `RIMS · ${colorName(look.rim, RIM_COLORS).toUpperCase()}`
-    : 'RIMS · BAKED IN';
-  $('#tab-body-label').textContent = car.tintOnly ? 'TINT' : 'BODY';
+  $('#shop-rim').textContent = car.rims ? `RIMS · ${rimSummary}` : 'RIMS · BAKED IN';
   $('#body-kind').textContent = car.tintOnly ? 'TINT' : 'COLOUR';
   $('#tint-note').hidden = !car.tintOnly;
   const rimGroup = $('#rim-swatches');
@@ -575,15 +632,19 @@ function refreshShowroom() {
   // aria-disabled rather than disabled, so keyboard focus stays on the button after a reset.
   $('#paint-reset').setAttribute('aria-disabled', String(isDefaultLook(look, car)));
 }
-function setShopTab(tab: 'body' | 'rims') {
-  for (const el of document.querySelectorAll<HTMLButtonElement>('.shop-tab')) {
-    const selected = el.dataset.tab === tab;
-    el.setAttribute('aria-selected', String(selected));
-    el.tabIndex = selected ? 0 : -1;
-  }
-  $('#pane-body').hidden = tab !== 'body';
-  $('#pane-rims').hidden = tab !== 'rims';
-  scene.setShowroomFocus(tab === 'rims' ? 'wheels' : 'car');
+function setGarageDrawer(next: GarageDrawer) {
+  garageDrawer = next;
+  const open = next !== 'none';
+  document.body.dataset.drawer = next;
+  $('#shop-drawer').hidden = !open;
+  $('#pane-body').hidden = next !== 'paint';
+  $('#pane-rims').hidden = next !== 'rims';
+  $('#toggle-paint').setAttribute('aria-expanded', String(next === 'paint'));
+  $('#toggle-rims').setAttribute('aria-expanded', String(next === 'rims'));
+  scene.setShowroomFocus(
+    panel === 'garage' ? garageFocusForDrawer(next) : 'car',
+    panel === 'garage' && open,
+  );
 }
 /** Paint changes apply live and are remembered per car. */
 function updateLook(change: Partial<CarLook>) {
@@ -606,7 +667,6 @@ function selectCar(id: CarId) {
   if (statusTimeout) clearTimeout(statusTimeout);
   setDockStatus('loading', `LOADING ${car.name}`);
   $('#stage-loader-name').textContent = car.name;
-  $('#systems').textContent = 'PREPARING YOUR MACHINE';
   audio.play('click');
   refreshShowroom();
   scrollCardIntoView(car.id);
@@ -619,7 +679,6 @@ function carLoaded(path: string) {
   scene.setLook(prefs.looks[car.id]);
   shownCar = car.id;
   loadingCar = null;
-  $('#systems').textContent = 'SYSTEMS ONLINE';
   if ($('#dock-status').dataset.kind === 'loading') setDockStatus('');
   document.body.classList.remove('car-loading');
   if (announceCar)
@@ -641,7 +700,6 @@ function carFailed(path: string) {
     ? `${failed.name} UNAVAILABLE · BACK IN ${fallback.name}`
     : `${failed.name} UNAVAILABLE`;
   setDockStatus('error', message);
-  $('#systems').textContent = 'MODEL UNAVAILABLE';
   announce(
     `${failed.name} ${failed.trim} could not be loaded.${fallback ? ` ${shownCar ? 'Staying in' : 'Switching to'} ${fallback.name} ${fallback.trim}.` : ''}`,
   );
@@ -676,18 +734,27 @@ function scrollCardIntoView(id: CarId) {
     behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
   });
 }
-function setPanel(next: 'drive' | 'garage') {
+function syncVisibility() {
+  const mode = sim.state.status === 'menu' ? 'menu' : 'playing';
+  const vis = panelVisibility(mode, panel);
+  $('#drive-panel').hidden = !vis.showDriveHero;
+  $('#garage-panel').hidden = !vis.showGaragePaint;
+  $('#showroom-dock').hidden = !vis.showCarSelector;
+  $('#car-info').hidden = !vis.showCarSpecs;
+  $('#landing-hint').hidden = !vis.showLandingHint;
+  document.body.dataset.mode = mode;
+  document.body.dataset.panel = panel;
+  document.body.dataset.state = bodyStateFor(sim.state.status);
+}
+function setPanel(next: MenuPanel) {
   panel = next;
-  $('#drive-panel').hidden = next !== 'drive';
-  $('#garage-panel').hidden = next !== 'garage';
+  syncVisibility();
   document
     .querySelectorAll<HTMLElement>('[data-panel]')
     .forEach((el) => el.classList.toggle('active', el.dataset.panel === next));
-  document.body.dataset.panel = next;
-  const rims = $('#tab-rims').getAttribute('aria-selected') === 'true';
-  scene.setShowroomFocus(next === 'garage' && rims ? 'wheels' : 'car');
-  // The carousel narrows beside the paint shop; keep the chosen car in view.
-  requestAnimationFrame(() => scrollCardIntoView(prefs.car));
+  // Always enter the Garage with the full unobstructed 3D showroom view first.
+  setGarageDrawer('none');
+  if (next === 'garage') requestAnimationFrame(() => scrollCardIntoView(prefs.car));
 }
 function setSound(enabled: boolean) {
   prefs.sound = enabled;
@@ -718,7 +785,7 @@ function startRun() {
   lastStatus = 'playing';
   lowAirAnnounced = false;
   peakCombo = 1;
-  document.body.dataset.mode = 'playing';
+  syncVisibility();
   $('#hud').hidden = false;
   $('#touch-controls').hidden = false;
   $('#scene').focus({ preventScroll: true });
@@ -736,12 +803,14 @@ function pauseRun() {
   clearInput();
   music.pause();
   audio.update(0, false, false);
+  document.body.dataset.state = bodyStateFor(sim.state.status);
   $<HTMLDialogElement>('#pause-dialog').showModal();
 }
 function resumeRun() {
   closeDialogs();
   clearInput();
   sim.resume();
+  document.body.dataset.state = bodyStateFor(sim.state.status);
   $('#scene').focus({ preventScroll: true });
   if (prefs.sound) void music.play().catch(() => {});
 }
@@ -754,7 +823,6 @@ function goHome() {
   music.pause();
   voice.pause();
   if (prefs.sound && audioStarted) track('title');
-  document.body.dataset.mode = 'menu';
   $('#hud').hidden = true;
   $('#touch-controls').hidden = true;
   setPanel(runPanel);
@@ -809,6 +877,10 @@ function crash() {
 }
 
 $('#start').addEventListener('click', openRunSetup);
+$('#open-garage').addEventListener('click', () => {
+  audio.play('click');
+  setPanel('garage');
+});
 $('#garage-start').addEventListener('click', openRunSetup);
 $('#run-profile').addEventListener('click', openRunSetup);
 $('#setup-close').addEventListener('click', closeRunSetup);
@@ -898,26 +970,33 @@ document.querySelectorAll<HTMLElement>('[role="radiogroup"]:not(#car-track)').fo
     const el = (event.target as Element).closest<HTMLButtonElement>('[role="radio"]');
     if (!el || el.disabled || el.getAttribute('aria-checked') === 'true') return;
     if (el.dataset.body) updateLook({ body: el.dataset.body });
-    else if (el.dataset.finish) updateLook({ finish: el.dataset.finish as CarLook['finish'] });
+    else if (el.dataset.rimDesign) updateLook({ rimDesign: el.dataset.rimDesign as RimDesign });
     else if (el.dataset.rim) updateLook({ rim: el.dataset.rim });
   });
 });
-arrowKeys($('.shop-tabs'), 'tab');
+$('#finish-select').addEventListener('change', (event) => {
+  const select = event.currentTarget as HTMLSelectElement;
+  updateLook({ finish: select.value as PaintFinish });
+});
 document
-  .querySelectorAll<HTMLButtonElement>('.shop-tab')
+  .querySelectorAll<HTMLButtonElement>('[data-drawer-toggle]')
   .forEach((el) =>
-    el.addEventListener('click', () => setShopTab(el.dataset.tab as 'body' | 'rims')),
+    el.addEventListener('click', () => {
+      audio.play('click');
+      setGarageDrawer(
+        toggleGarageDrawer(garageDrawer, el.dataset.drawerToggle as 'paint' | 'rims'),
+      );
+    }),
   );
+$('#shop-close').addEventListener('click', () => {
+  audio.play('click');
+  setGarageDrawer('none');
+});
 $('#paint-reset').addEventListener('click', () => {
   if ($('#paint-reset').getAttribute('aria-disabled') === 'true') return;
   const car = carById(prefs.car);
   updateLook({ ...car.look });
   announce(`${car.name} paint reset to ${lookSummary(car.look).toLowerCase()}.`);
-});
-$('#customize').addEventListener('click', () => {
-  audio.play('click');
-  setPanel('garage');
-  $<HTMLButtonElement>('.shop-tab[aria-selected="true"]').focus({ preventScroll: true });
 });
 $('#ci-toggle').addEventListener('click', () => {
   const open = $('#ci-toggle').getAttribute('aria-expanded') !== 'true';
@@ -966,7 +1045,8 @@ window.addEventListener('keydown', (event) => {
       break;
     case 'close':
       if ($<HTMLDialogElement>('#run-setup-dialog').open) closeRunSetup();
-      else closeDialogs();
+      else if (anyDialog()) closeDialogs();
+      else if (panel === 'garage' && garageDrawer !== 'none') setGarageDrawer('none');
       break;
     case 'control':
       keys.add(event.code);
@@ -980,7 +1060,7 @@ function pauseForFocusLoss() {
   voice.pause();
   pauseRun();
 }
-window.addEventListener('blur', pauseForFocusLoss);
+window.addEventListener('blur', clearInput);
 window.addEventListener('focus', () => {
   if (!document.hidden && sim.state.status === 'menu' && prefs.sound && audioStarted)
     track('title');
@@ -1127,14 +1207,20 @@ function frame(now: number) {
     hud.distance.textContent = `${(s.distance / 1000).toFixed(2)} KM`;
     hud.bolts.textContent = String(s.bolts);
     hud.speed.textContent = String(Math.round(s.speed * 3.6));
+    document.body.dataset.braking = s.braking ? '1' : '0';
+    document.body.dataset.steer = s.steer.toFixed(2);
     hud.mode.textContent =
       s.rocket > 0
         ? 'ROCKET ASSIST'
-        : s.y > 0.8
-          ? 'FLIGHT MODE'
-          : s.boosting
-            ? 'THRUST ENGAGED'
-            : 'ELECTRIC DRIVE';
+        : s.braking
+          ? s.y > 0.8
+            ? 'AIR BRAKE'
+            : 'BRAKING'
+          : s.y > 0.8
+            ? 'FLIGHT MODE'
+            : s.boosting
+              ? 'THRUST ENGAGED'
+              : 'ELECTRIC DRIVE';
     hud.combo.textContent = `×${s.combo * (s.double > 0 ? 2 : 1)}`;
     hud.comboFill.style.transform = `scaleX(${Math.min(1, s.comboTimer / 4)})`;
     hud.comboDisplay.classList.toggle('active', s.combo > 1);
@@ -1181,18 +1267,17 @@ function frame(now: number) {
     $('#event-toast').classList.remove('show');
     toastUntil = 0;
   }
-  requestAnimationFrame(frame);
+  if (scene.isSoftwareGl) scene.afterDraw(() => requestAnimationFrame(frame));
+  else requestAnimationFrame(frame);
 }
-document.body.dataset.mode = 'menu';
-document.body.dataset.panel = 'drive';
+setPanel('drive');
 refreshRecords();
-setShopTab('body');
+setGarageDrawer('none');
 refreshShowroom();
 if (loadingCar) {
   setDockStatus('loading', `LOADING ${carById(loadingCar).name}`);
   $('#stage-loader-name').textContent = carById(loadingCar).name;
 }
-requestAnimationFrame(() => scrollCardIntoView(prefs.car));
 setSound(prefs.sound);
 requestAnimationFrame(frame);
 
