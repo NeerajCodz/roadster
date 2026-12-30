@@ -185,7 +185,7 @@ button {
   content: '';
   position: absolute;
   left: 0;
-  right: 16px;
+  right: 0;
   bottom: -1px;
   height: 2px;
   background: var(--volt);
@@ -254,12 +254,13 @@ button {
   flex-shrink: 0;
 }
 h1 {
-  font-size: clamp(54px, 6.4vw, 105px);
-  letter-spacing: -5.5px;
-  line-height: 0.97;
+  font-size: clamp(54px, 6.4vw, 102px);
+  letter-spacing: -5px;
+  line-height: 0.96;
   font-weight: 500;
-  margin: 30px 0 24px;
+  margin: 0 0 22px;
   font-family: var(--mono);
+  text-wrap: balance;
 }
 h1 em,
 h2 em {
@@ -267,11 +268,50 @@ h2 em {
   color: var(--volt);
 }
 .hero-copy {
-  font-size: 12px;
-  line-height: 1.9;
+  font-size: 13px;
+  line-height: 1.75;
   color: #bdc2b6;
   letter-spacing: 0.15px;
-  margin: 0 0 29px;
+  margin: 0 0 30px;
+  max-width: 38ch;
+}
+.hero-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.hero-garage-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  height: 58px;
+  padding: 0 24px;
+  background: rgba(17, 23, 19, 0.72);
+  border: 1px solid var(--line);
+  color: var(--ivory);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1.8px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    border-color 0.2s,
+    color 0.2s,
+    background 0.2s,
+    transform 0.2s;
+}
+.hero-garage-button:hover {
+  border-color: var(--volt);
+  color: var(--volt);
+  background: rgba(220, 245, 105, 0.08);
+  transform: translateY(-2px);
+}
+.hero-garage-button svg {
+  width: 16px;
+  height: 16px;
 }
 .primary-button {
   display: flex;
@@ -337,11 +377,25 @@ kbd {
 }
 .record-strip {
   display: flex;
-  gap: 45px;
-  margin-top: 38px;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+  font-family: var(--mono);
 }
-.record-strip > div {
-  min-width: 100px;
+.record-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.micro-label-inline {
+  font-size: 8px;
+  letter-spacing: 1.5px;
+  color: #8f9c85;
+}
+.record-sep {
+  color: rgba(233, 239, 219, 0.3);
+  font-size: 12px;
 }
 .micro-label {
   display: block;
@@ -352,59 +406,50 @@ kbd {
   line-height: 1.5;
 }
 .record-strip strong {
-  display: inline-block;
   font-family: var(--mono);
-  font-weight: 400;
-  font-size: 25px;
-  letter-spacing: -0.8px;
-  margin-top: 7px;
+  font-weight: 500;
+  font-size: 15px;
+  letter-spacing: -0.3px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ivory);
 }
 .stat-unit {
   font-family: var(--mono);
   font-size: 8px;
   color: #9aa68f;
-  margin-left: 6px;
 }
-.site-footer {
+.landing-hint {
   position: fixed;
-  left: 4.2%;
-  right: 4.2%;
-  bottom: 0;
-  height: 66px;
-  border-top: 1px solid var(--line);
+  left: 7.3%;
+  bottom: 28px;
   z-index: 3;
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  gap: 14px;
   font-family: var(--mono);
-  font-size: 7px;
-  letter-spacing: 1.2px;
-  color: #a8b39c;
+  font-size: 8px;
+  letter-spacing: 1.3px;
+  color: #b4beaa;
+  pointer-events: none;
 }
-.site-footer > span {
-  display: flex;
+.landing-hint > span {
+  display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 5px;
+  white-space: nowrap;
 }
-.site-footer b {
-  font-weight: 400;
-  color: #dde4d3;
+.landing-hint kbd {
+  font-size: 7px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
 }
-.tiny-dot {
-  width: 4px;
-  height: 4px;
-  background: var(--volt);
-  border-radius: 50%;
-}
-.footer-cross {
-  font-style: normal;
-  font-size: 22px;
-  color: #c2ceb4;
-  margin-left: 25px;
+.hint-sep {
+  color: rgba(233, 239, 219, 0.28);
 }
 body[data-mode='playing'] .menu-shade,
 body[data-mode='playing'] .menu-content,
-body[data-mode='playing'] .site-footer,
+body[data-mode='playing'] .landing-hint,
 body[data-mode='playing'] .main-nav {
   opacity: 0;
   pointer-events: none;
@@ -449,6 +494,7 @@ body[data-mode='playing'] .pause-button {
   font-size: 34px;
   letter-spacing: -1px;
   font-weight: 400;
+  font-variant-numeric: tabular-nums;
   display: block;
   line-height: 1.4;
 }
@@ -548,6 +594,7 @@ body[data-mode='playing'] .pause-button {
   font-size: 69px;
   line-height: 1;
   font-weight: 400;
+  font-variant-numeric: tabular-nums;
   letter-spacing: -5px;
 }
 .speed-display > div:not(.speed-bars) {
@@ -767,10 +814,9 @@ body[data-mode='playing'] .pause-button {
   flex-direction: column;
   width: 50px;
   height: 50px;
-  background: #132518a1;
+  background: rgba(19, 37, 24, 0.78);
   border: 1px solid #deefca40;
   border-radius: 50%;
-  backdrop-filter: blur(8px);
 }
 .touch-controls button span {
   font-family: var(--mono);
@@ -811,8 +857,7 @@ body[data-mode='playing'] .pause-button {
   box-shadow: 0 30px 120px #0005;
 }
 .panel-dialog::backdrop {
-  background: #0b120de0;
-  backdrop-filter: blur(9px);
+  background: rgba(11, 18, 13, 0.88);
 }
 .panel-dialog:focus {
   outline: none;
@@ -1117,18 +1162,15 @@ select {
   .eyebrow {
     font-size: 10px;
   }
-  .record-strip {
-    margin-top: 50px;
-  }
   .record-strip strong {
-    font-size: 29px;
+    font-size: 16px;
   }
   .primary-button {
     width: 280px;
     height: 64px;
   }
-  .start-hint {
-    width: 280px;
+  .hero-garage-button {
+    height: 64px;
   }
 }
 @media (max-height: 800px) and (min-width: 901px) {
@@ -1143,26 +1185,17 @@ select {
   }
   h1 {
     font-size: clamp(54px, 6vw, 85px);
-    margin: 22px 0 18px;
+    margin: 0 0 18px;
   }
   .hero-copy {
-    margin-bottom: 21px;
-    font-size: 11px;
+    margin-bottom: 22px;
+    font-size: 12px;
   }
   .primary-button {
     height: 51px;
   }
-  .start-hint {
-    margin-top: 12px;
-  }
-  .record-strip {
-    margin-top: 25px;
-  }
-  .record-strip strong {
-    font-size: 22px;
-  }
-  .site-footer {
-    height: 57px;
+  .hero-garage-button {
+    height: 51px;
   }
 }
 @media (max-width: 1100px) {
@@ -1327,49 +1360,31 @@ select {
     margin-bottom: 22px;
   }
   .primary-button {
-    width: 215px;
-    height: 50px;
-    font-size: 8px;
+    width: 196px;
+    height: 48px;
+    font-size: 9px;
     letter-spacing: 1.5px;
     padding: 0 18px;
+  }
+  .hero-garage-button {
+    height: 48px;
+    padding: 0 18px;
+    font-size: 9px;
+    letter-spacing: 1.5px;
   }
   .primary-button svg {
     width: 17px;
     height: 17px;
   }
-  .start-hint {
-    width: 215px;
-    font-size: 6px;
-    margin-top: 12px;
-  }
-  .start-hint kbd {
-    font-size: 6px;
-    height: 16px;
-  }
   .record-strip {
-    margin-top: 29px;
-    gap: 25px;
+    margin-top: 12px;
+    gap: 8px;
   }
   .record-strip strong {
-    font-size: 21px;
+    font-size: 14px;
   }
-  .record-strip .micro-label {
-    font-size: 6px;
-    letter-spacing: 1.1px;
-  }
-  .stat-unit {
-    font-size: 6px;
-  }
-  .site-footer {
-    height: 52px;
-    left: 6%;
-    right: 6%;
-    font-size: 5.5px;
-    letter-spacing: 0.8px;
-  }
-  .footer-cross {
-    font-size: 18px;
-    margin-left: 12px;
+  .landing-hint {
+    display: none;
   }
   .menu-shade {
     background:
@@ -1704,14 +1719,16 @@ select {
   .primary-button {
     height: 40px;
     font-size: 8px;
-    width: 220px;
+    width: 200px;
   }
-  .start-hint,
-  .record-strip {
+  .hero-garage-button {
+    height: 40px;
+    padding: 0 16px;
+    font-size: 8px;
+  }
+  .record-strip,
+  .landing-hint {
     display: none;
-  }
-  .site-footer {
-    height: 35px;
   }
   .bottom-hud {
     bottom: 23px;
@@ -2906,9 +2923,6 @@ body[data-mode='playing'] .showroom-dock {
   .hero h1 {
     font-size: clamp(50px, 5.2vw, 76px);
   }
-  .start-hint {
-    display: none;
-  }
   .car-info {
     top: calc(90px + 2.5vh);
     width: 272px;
@@ -3239,13 +3253,14 @@ body[data-mode='playing'] .showroom-dock {
 }
 @media (max-aspect-ratio: 799/1000) and (max-width: 650px) {
   :root {
-    --menu-top: 138px;
+    --menu-top: 148px;
   }
   .hero-copy {
-    display: none;
+    margin-bottom: 18px;
+    font-size: 11px;
   }
   .hero .primary-button {
-    margin-top: 4px;
+    margin-top: 0;
   }
   .car-card {
     flex-basis: 150px;
@@ -3925,20 +3940,24 @@ body.car-loading .car-info .seg-bar i.on {
   gap: 10px;
   width: max-content;
   max-width: 100%;
-  margin-top: 15px;
-  padding: 8px 0;
+  margin-top: 22px;
+  padding: 6px 0;
   background: none;
   border: 0;
   color: #c6d0b9;
   font-family: var(--mono);
-  font-size: 8px;
-  letter-spacing: 1px;
+  font-size: 9px;
+  letter-spacing: 1.1px;
+  transition: color 0.16s;
+}
+.selected-run:hover {
+  color: var(--ivory);
 }
 .selected-run > span {
   color: #8f9c85;
 }
 .selected-run > b {
-  font-weight: 400;
+  font-weight: 500;
   color: var(--volt);
 }
 .selected-run > svg {
@@ -3946,7 +3965,7 @@ body.car-loading .car-info .seg-bar i.on {
   height: 13px;
 }
 .hero:has(.selected-run) .record-strip {
-  margin-top: 17px;
+  margin-top: 10px;
 }
 .run-setup-dialog {
   width: min(940px, calc(100vw - 40px));
