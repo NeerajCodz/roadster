@@ -2,12 +2,14 @@
 
 export type CarId = 'roadster' | 'original' | 'concept';
 export type PaintFinish = 'factory' | 'gloss' | 'metallic' | 'satin' | 'matte' | 'chrome';
+export type RimDesign = 'stock' | 'mesh' | 'turbine' | 'five-star' | 'aerodisc';
 
 /** A car's customisable appearance. `factory` restores the model's authored colour and finish. */
 export interface CarLook {
   body: string;
   finish: PaintFinish;
   rim: string;
+  rimDesign?: RimDesign;
 }
 
 export interface CarSpec {
@@ -45,14 +47,14 @@ export const CARS: readonly CarSpec[] = [
     stars: 5,
     rating: 2840,
     stats: { topSpeed: 402, zeroToHundred: 1.9, handling: 9.2, thrusters: 4 },
-    look: { body: FACTORY, finish: 'factory', rim: FACTORY },
+    look: { body: FACTORY, finish: 'factory', rim: FACTORY, rimDesign: 'stock' },
     factoryHex: '#e9e6e0',
     rims: true,
     tintOnly: false,
   },
   {
     id: 'original',
-    model: 'reference/models/roadster_user.glb',
+    model: 'procedural:rush-original',
     name: 'RUSH ORIGINAL',
     trim: 'ROADSTER',
     tagline: 'THE ONE THAT STARTED IT.',
@@ -60,14 +62,14 @@ export const CARS: readonly CarSpec[] = [
     stars: 4,
     rating: 2210,
     stats: { topSpeed: 350, zeroToHundred: 2.4, handling: 8.1, thrusters: 2 },
-    look: { body: FACTORY, finish: 'factory', rim: FACTORY },
-    factoryHex: '#9a9ea1',
-    rims: false,
-    tintOnly: true,
+    look: { body: FACTORY, finish: 'factory', rim: FACTORY, rimDesign: 'stock' },
+    factoryHex: '#b8bec6',
+    rims: true,
+    tintOnly: false,
   },
   {
     id: 'concept',
-    model: 'CarConcept.glb',
+    model: 'procedural:aero-gt',
     name: 'AERO GT',
     trim: 'CONCEPT',
     tagline: 'PRECISION IN EVERY DETAIL.',
@@ -75,8 +77,8 @@ export const CARS: readonly CarSpec[] = [
     stars: 4,
     rating: 2365,
     stats: { topSpeed: 331, zeroToHundred: 2.9, handling: 9.6, thrusters: 2 },
-    look: { body: '#d7ed65', finish: 'metallic', rim: FACTORY },
-    // CarConcept's authored "Paint 1 Carmine"; the showroom spec above repaints it Volt.
+    look: { body: '#d7ed65', finish: 'metallic', rim: FACTORY, rimDesign: 'stock' },
+    // Aero GT's factory finish is Carmine Metallic; showroom spec repaints it Volt.
     factoryHex: '#d40c0c',
     rims: true,
     tintOnly: false,
@@ -120,6 +122,14 @@ export const RIM_COLORS: readonly { name: string; hex: string }[] = [
   { name: 'Rosso', hex: '#b3121f' },
 ];
 
+export const RIM_DESIGNS: readonly { id: RimDesign; label: string; subtitle: string }[] = [
+  { id: 'stock', label: 'FACTORY', subtitle: 'OEM SPEC' },
+  { id: 'mesh', label: 'Y-MESH', subtitle: 'FORGED 10-ARM' },
+  { id: 'turbine', label: 'TURBINE', subtitle: 'AERO 8-BLADE' },
+  { id: 'five-star', label: '5-STAR', subtitle: 'DEEP DISH' },
+  { id: 'aerodisc', label: 'TURBOFAN', subtitle: 'GROUP C DISC' },
+];
+
 export const FINISHES: readonly { id: PaintFinish; label: string }[] = [
   { id: 'factory', label: 'FACTORY' },
   { id: 'gloss', label: 'GLOSS' },
@@ -148,6 +158,7 @@ export const FINISH_PARAMS: Record<
 
 const HEX = /^#[0-9a-f]{6}$/i;
 const FINISH_IDS = new Set<string>(FINISHES.map((finish) => finish.id));
+const RIM_DESIGN_IDS = new Set<string>(RIM_DESIGNS.map((design) => design.id));
 
 /** Validates a stored look, falling back to the car's defaults field by field. */
 export function sanitizeLook(value: unknown, car: CarSpec): CarLook {
@@ -163,6 +174,10 @@ export function sanitizeLook(value: unknown, car: CarSpec): CarLook {
         ? (look.finish as PaintFinish)
         : car.look.finish,
     rim: colour(look.rim, car.look.rim),
+    rimDesign:
+      typeof look.rimDesign === 'string' && RIM_DESIGN_IDS.has(look.rimDesign)
+        ? (look.rimDesign as RimDesign)
+        : (car.look.rimDesign ?? 'stock'),
   };
 }
 
@@ -212,6 +227,9 @@ export function colorName(hex: string, palette: readonly Swatch[] = BODY_COLORS)
 export const finishLabel = (finish: PaintFinish): string =>
   FINISHES.find((item) => item.id === finish)?.label ?? 'FACTORY';
 
+export const rimDesignLabel = (design: RimDesign | undefined): string =>
+  RIM_DESIGNS.find((item) => item.id === design)?.label ?? 'FACTORY';
+
 /** Paint shop read-out such as "ANO WHITE · SATIN". */
 export function lookSummary(look: CarLook): string {
   if (look.body === FACTORY && look.finish === 'factory') return 'FACTORY SPEC';
@@ -230,6 +248,7 @@ export function isDefaultLook(look: CarLook, car: CarSpec): boolean {
   return (
     same(look.body, car.look.body) &&
     look.finish === car.look.finish &&
-    same(look.rim, car.look.rim)
+    same(look.rim, car.look.rim) &&
+    (look.rimDesign ?? 'stock') === (car.look.rimDesign ?? 'stock')
   );
 }
