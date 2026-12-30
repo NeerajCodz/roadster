@@ -241,10 +241,10 @@ export function trafficRoadPose(traffic: {
   const worldSteer =
     traffic.targetLane === undefined
       ? 0
-      : THREE.MathUtils.clamp((traffic.targetLane * LANE_WIDTH - traffic.x) * -0.04, -0.15, 0.15);
+      : THREE.MathUtils.clamp((traffic.targetLane * LANE_WIDTH - traffic.x) * -0.1, -0.34, 0.34);
   const steer = worldSteer * direction;
   return {
-    heading: (direction < 0 ? Math.PI : 0) + steer * 0.3,
+    heading: (direction < 0 ? Math.PI : 0) + steer * 0.22,
     steer,
     signal: ((traffic.signal ?? 0) * direction) as -1 | 0 | 1,
   };
