@@ -9,6 +9,14 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import type { Entity, GameState } from './simulation';
 import { spinWheels } from './vehicle';
 import { carById, FACTORY, FINISH_PARAMS, type CarLook } from './cars';
+import { buildProceduralCarModel, isProceduralModelPath } from './car-models';
+import { applyRimDesignToCar } from './rim-designs';
+import {
+  buildGarageScene,
+  computeGarageCameraPose,
+  GARAGE_DIMENSIONS,
+  type GarageScene,
+} from './garage-scene';
 import { GANTRY_LAYOUT } from './road-layout';
 import { LANE_WIDTH, roadFor, type RoadModeId } from './run-settings';
 import {
@@ -56,13 +64,18 @@ export class GameRenderer {
   private output: OutputPass;
   private road = new THREE.Group();
   private scenery = new THREE.Group();
+  private outdoorTerrain = new THREE.Group();
+  private garageShowroom: GarageScene;
+  private inGarage = false;
   private roadMode: string | null = null;
   private roadModes = new Map<string, { road: THREE.Group; scenery: THREE.Group }>();
   private asphalt: THREE.Texture | null = null;
   private billboardTextures = new Map<number, THREE.Texture>();
   private gantryTexture: THREE.Texture | null = null;
   private car = new THREE.Group();
+  private outdoorHemi: THREE.HemisphereLight;
   private sun: THREE.DirectionalLight;
+  private outdoorRim: THREE.DirectionalLight;
   private sky: THREE.Mesh;
   private entityMeshes = new Map<number, THREE.Group>();
   private exhausts: THREE.Mesh[] = [];
@@ -74,6 +87,8 @@ export class GameRenderer {
   private shield: THREE.Mesh;
   private streaks: THREE.LineSegments;
   private quality: 'high' | 'performance' = 'high';
+  readonly isSoftwareGl: boolean;
+  private afterDrawTimer = 0;
   private elapsed = 0;
   private lastStatus = 'menu';
   private disposed = false;
@@ -99,28 +114,48 @@ export class GameRenderer {
   private ownedRoots = new Set<THREE.Object3D>();
   private textures = new Set<THREE.Texture>();
   private environmentTarget: THREE.WebGLRenderTarget | null = null;
+  private studioEnvTarget: THREE.WebGLRenderTarget | null = null;
   private environmentGenerator: THREE.PMREMGenerator | null = null;
   private targetCamera = new THREE.Vector3();
   private targetAim = new THREE.Vector3();
   private entityIds = new Set<number>();
   private fogDay = new THREE.Color('#927b94');
   private fogNight = new THREE.Color('#302a54');
+  private outdoorFog: THREE.Fog;
+  private garageFog = new THREE.Fog('#0c1016', 28, 65);
+  private garageBg = new THREE.Color('#0c1016');
+  private showroomDrawerOpen = false;
   onModelLoaded?: (name: string) => void;
   onModelError?: (name: string) => void;
 
   constructor(canvas: HTMLCanvasElement) {
+    this.isSoftwareGl = (() => {
+      const probe = document.createElement('canvas').getContext('webgl2');
+      if (!probe) return true;
+      const ext = probe.getExtension('WEBGL_debug_renderer_info');
+      const gpu = [
+        String(probe.getParameter(probe.RENDERER) ?? ''),
+        ext ? String(probe.getParameter(ext.UNMASKED_RENDERER_WEBGL) ?? '') : '',
+      ].join(' ');
+      probe.getExtension('WEBGL_lose_context')?.loseContext();
+      return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    })();
     this.renderer = new THREE.WebGLRenderer({
       canvas,
-      antialias: true,
+      antialias: !this.isSoftwareGl,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.6));
-    this.renderer.shadowMap.enabled = true;
+    this.renderer.setPixelRatio(
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.6),
+    );
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1;
-    this.scene.fog = new THREE.Fog(this.fogDay, 140, 700);
-    this.scene.add(new THREE.HemisphereLight('#c0a0de', '#554132', 1.05));
+    this.outdoorFog = new THREE.Fog(this.fogDay, 140, 700);
+    this.scene.fog = this.outdoorFog;
+    this.outdoorHemi = new THREE.HemisphereLight('#c0a0de', '#554132', 1.05);
+    this.scene.add(this.outdoorHemi);
     this.sun = new THREE.DirectionalLight('#ffb674', 2.6);
     this.sun.position.set(-50, 45, -100);
     this.sun.castShadow = true;
@@ -136,38 +171,48 @@ export class GameRenderer {
     this.sun.shadow.bias = -0.0005;
     this.sun.shadow.normalBias = 0.04;
     this.scene.add(this.sun, this.sun.target);
-    const rim = new THREE.DirectionalLight('#c7d4ff', 1.1);
-    rim.position.set(8, 10, 15);
-    this.scene.add(rim);
+    this.outdoorRim = new THREE.DirectionalLight('#c7d4ff', 1.1);
+    this.outdoorRim.position.set(8, 10, 15);
+    this.scene.add(this.outdoorRim);
     const pmrem = (this.environmentGenerator = new THREE.PMREMGenerator(this.renderer));
     const room = new RoomEnvironment();
-    this.environmentTarget = pmrem.fromScene(room, 0.04);
-    this.scene.environment = this.environmentTarget.texture;
+    this.studioEnvTarget = pmrem.fromScene(room, 0.04);
+    this.environmentTarget = this.studioEnvTarget;
+    this.scene.environment = this.studioEnvTarget.texture;
     room.dispose();
-    new HDRLoader().load(
-      asset('venice_sunset_1k.hdr'),
-      (hdr) => {
-        if (!this.disposed) {
-          const target = pmrem.fromEquirectangular(hdr);
-          this.environmentTarget?.dispose();
-          this.environmentTarget = target;
-          this.scene.environment = target.texture;
-          this.scene.environmentIntensity = 0.95;
-        }
-        hdr.dispose();
-        if (this.environmentGenerator === pmrem) {
-          pmrem.dispose();
-          this.environmentGenerator = null;
-        }
-      },
-      undefined,
-      () => {
-        if (this.environmentGenerator === pmrem) {
-          pmrem.dispose();
-          this.environmentGenerator = null;
-        }
-      },
-    );
+    if (this.isSoftwareGl) {
+      pmrem.dispose();
+      this.environmentGenerator = null;
+    } else {
+      new HDRLoader().load(
+        asset('venice_sunset_1k.hdr'),
+        (hdr) => {
+          if (!this.disposed) {
+            const target = pmrem.fromEquirectangular(hdr);
+            if (this.environmentTarget && this.environmentTarget !== this.studioEnvTarget) {
+              this.environmentTarget.dispose();
+            }
+            this.environmentTarget = target;
+            if (!this.inGarage) {
+              this.scene.environment = target.texture;
+              this.scene.environmentIntensity = 0.95;
+            }
+          }
+          hdr.dispose();
+          if (this.environmentGenerator === pmrem) {
+            pmrem.dispose();
+            this.environmentGenerator = null;
+          }
+        },
+        undefined,
+        () => {
+          if (this.environmentGenerator === pmrem) {
+            pmrem.dispose();
+            this.environmentGenerator = null;
+          }
+        },
+      );
+    }
 
     this.sky = new THREE.Mesh(
       new THREE.SphereGeometry(1200, 32, 24),
@@ -193,8 +238,14 @@ export class GameRenderer {
       }),
     );
     this.scene.add(this.sky);
+    this.scene.add(this.outdoorTerrain);
     this.buildTerrain();
     this.setRoadMode('normal');
+    this.garageShowroom = buildGarageScene();
+    this.garageShowroom.root.visible = false;
+    this.scene.add(this.garageShowroom.root);
+    this.ownedRoots.add(this.garageShowroom.root);
+    for (const tex of this.garageShowroom.textures) this.textures.add(tex);
     this.car = this.makeTraffic(0, '#d7ed65');
     this.car.scale.setScalar(1.08);
     this.ownedRoots.add(this.car);
@@ -225,8 +276,7 @@ export class GameRenderer {
     this.composer.addPass(this.output);
     this.resize();
     this.camera.position.set(5.5, 2.4, 6.2);
-    this.camera.lookAt(-4.5, 0.65, -0.3);
-    void this.loadCar(carById('roadster').model);
+    this.camera.lookAt(-3.8, 0.65, -0.3);
   }
 
   async loadCar(path: string) {
@@ -282,20 +332,27 @@ export class GameRenderer {
 
   private async loadPlayerModel(path: string): Promise<THREE.Group | null> {
     try {
-      const gltf = await new GLTFLoader().loadAsync(asset(path));
-      if (this.disposed) {
-        this.disposeObjects([gltf.scene]);
-        return null;
+      let sourceScene: THREE.Object3D | null = null;
+      if (isProceduralModelPath(path)) {
+        sourceScene = buildProceduralCarModel(path);
+        if (!sourceScene) return null;
+      } else {
+        const gltf = await new GLTFLoader().loadAsync(asset(path));
+        if (this.disposed) {
+          this.disposeObjects([gltf.scene]);
+          return null;
+        }
+        sourceScene = gltf.scene;
       }
       const model = new THREE.Group();
       const oriented = new THREE.Group();
       oriented.rotation.y = Math.PI;
-      oriented.add(gltf.scene);
+      oriented.add(sourceScene);
       oriented.updateMatrixWorld(true);
       const bounds = new THREE.Box3().setFromObject(oriented, true);
       const size = bounds.getSize(new THREE.Vector3());
       if (!Number.isFinite(size.z) || size.z <= 0) {
-        this.disposeObjects([gltf.scene]);
+        this.disposeObjects([sourceScene]);
         return null;
       }
       const scale = 4.3 / size.z;
@@ -308,11 +365,11 @@ export class GameRenderer {
       model.updateMatrixWorld(true);
       const thrusters: THREE.Vector3[] = [];
       for (let i = 0; i < FLAME_SLOTS; i++) {
-        const mount = gltf.scene.getObjectByName(`ThrusterMount${i}`);
+        const mount = sourceScene.getObjectByName(`ThrusterMount${i}`);
         if (mount) thrusters.push(mount.getWorldPosition(new THREE.Vector3()));
       }
       if (thrusters.length) model.userData.thrusters = thrusters;
-      gltf.scene.traverse((object) => {
+      sourceScene.traverse((object) => {
         if (!(object instanceof THREE.Mesh)) return;
         object.castShadow = true;
         object.receiveShadow = true;
@@ -327,6 +384,31 @@ export class GameRenderer {
           } else if (/paint/i.test(mat.name) && mat.name !== 'CarPaint') {
             mat.metalness = 0.8;
             mat.roughness = 0.24;
+            mat.envMapIntensity = 1.25;
+          } else if (mat.name === 'CarPaint') {
+            mat.envMapIntensity = 1.45;
+            if (mat instanceof THREE.MeshPhysicalMaterial) {
+              mat.clearcoat = 1;
+              mat.clearcoatRoughness = 0.06;
+            }
+          } else if (/^tire$/i.test(mat.name)) {
+            mat.roughness = 0.88;
+            mat.metalness = 0;
+          } else if (/^caliper$/i.test(mat.name)) {
+            // Anodised performance crimson brake calipers gleaming through the alloy spokes.
+            mat.color.set('#dc241c');
+            mat.emissive.set('#3a0604');
+            mat.emissiveIntensity = 0.25;
+            mat.metalness = 0.65;
+            mat.roughness = 0.24;
+            mat.envMapIntensity = 1.4;
+          } else if (/^(?:wheelspoke|wheelface|chrome)$/i.test(mat.name)) {
+            mat.envMapIntensity = 1.6;
+          } else if (/^glass$/i.test(mat.name)) {
+            mat.color.set('#0e1720');
+            mat.roughness = 0.05;
+            mat.metalness = 0.14;
+            mat.envMapIntensity = 1.65;
           }
           // Remember the authored finish so the paint shop can always restore it.
           if (PAINT_MATERIAL.test(mat.name) || RIM_MATERIAL.test(mat.name)) {
@@ -339,18 +421,20 @@ export class GameRenderer {
               clearcoatRoughness: physical.clearcoatRoughness ?? 0,
             };
           }
-          if (mat.map)
+          if (mat.map) {
             mat.map.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+            if (isProceduralModelPath(path)) this.textures.add(mat.map);
+          }
           if (/license/i.test(mat.name)) {
             if (mat.map) this.textures.add(mat.map);
             mat.map = null;
             mat.color.set('#181b18');
             mat.needsUpdate = true;
           }
-          // The procedural roadster's `BrakeLight` is already tuned; light the others' lamps.
-          if (/brakelight/i.test(mat.name) && mat.name !== 'BrakeLight') {
-            mat.emissive.set('#ff2e0b');
-            mat.emissiveIntensity = 2;
+          // Tune all brake light materials to crisp deep crimson emissive ready for dynamic braking.
+          if (/brake/i.test(mat.name)) {
+            mat.emissive.set('#ff1c0e');
+            mat.emissiveIntensity = mat.name === 'BrakeLight' ? 1.8 : 2;
           }
         }
       });
@@ -370,7 +454,7 @@ export class GameRenderer {
   }
 
   private applyLook() {
-    const { body, finish, rim } = this.look;
+    const { body, finish, rim, rimDesign } = this.look;
     for (const mat of this.paints) {
       const factory = mat.userData.factory;
       if (!factory) continue;
@@ -390,6 +474,7 @@ export class GameRenderer {
       if (rim === FACTORY) mat.color.copy(factory.color);
       else mat.color.set(rim);
     }
+    applyRimDesignToCar(this.car, rimDesign ?? 'stock', this.rims[0] ?? null);
   }
 
   /** Showroom turntable: drag deltas in radians, with a release fling. */
@@ -401,8 +486,9 @@ export class GameRenderer {
   releaseMenuYaw() {
     this.menuDragging = false;
   }
-  setShowroomFocus(focus: 'car' | 'wheels') {
+  setShowroomFocus(focus: 'car' | 'wheels', drawerOpen = focus === 'wheels') {
     this.showroomFocus = focus;
+    this.showroomDrawerOpen = drawerOpen;
   }
 
   /** Point the flames at the model's own thruster mounts, or at the generic nozzles. */
@@ -423,15 +509,39 @@ export class GameRenderer {
       }
     });
   }
+  /** Waits for software-WebGL rasterization to finish before scheduling the next frame. */
+  afterDraw(cb: () => void) {
+    if (this.disposed) return;
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    if (typeof gl.fenceSync !== 'function') {
+      this.afterDrawTimer = window.setTimeout(cb, 80);
+      return;
+    }
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    const poll = () => {
+      if (this.disposed) {
+        if (sync) gl.deleteSync(sync);
+        return;
+      }
+      const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+      if (state === gl.UNSIGNALED) {
+        this.afterDrawTimer = window.setTimeout(poll, 5);
+      } else {
+        if (sync) gl.deleteSync(sync);
+        this.afterDrawTimer = window.setTimeout(cb, 80);
+      }
+    };
+    this.afterDrawTimer = window.setTimeout(poll, 5);
+  }
   setQuality(quality: 'high' | 'performance') {
     this.quality = quality;
     if (this.disposed) return;
-    this.renderer.setPixelRatio(
-      Math.min(window.devicePixelRatio || 1, quality === 'high' ? 1.6 : 1),
-    );
+    const high = quality === 'high' && !this.isSoftwareGl;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, high ? 1.6 : 1));
     this.composer.setPixelRatio(this.renderer.getPixelRatio());
-    this.renderer.shadowMap.enabled = quality === 'high';
-    this.bloom.enabled = quality === 'high';
+    this.renderer.shadowMap.enabled = high;
+    this.bloom.enabled = high;
     this.resize();
   }
   resize() {
@@ -442,6 +552,10 @@ export class GameRenderer {
     this.composer?.setSize(width, height);
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
+    if (this.elapsed > 0) {
+      if (this.quality === 'high' && !this.isSoftwareGl) this.composer.render();
+      else this.renderer.render(this.scene, this.camera);
+    }
   }
 
   update(state: GameState, dt: number, garage = false) {
@@ -450,17 +564,49 @@ export class GameRenderer {
     this.elapsed += dt;
     const menu = state.status === 'menu';
     const moving = state.status === 'playing';
+    const wasInGarage = this.inGarage;
+    const inGarage = menu && garage;
+    this.inGarage = inGarage;
     this.setRoadMode(state.options?.mode ?? 'normal', state.options?.laneCount);
     const travel = menu ? this.elapsed * 2 : state.distance;
     const roadOffset = travel % ROAD_MARKING_PERIOD;
     this.road.position.z = roadOffset;
     this.scenery.position.z = travel % SCENERY_LENGTH;
     const night = menu ? 0 : Math.pow(Math.sin((state.distance / 4400) * Math.PI), 2) * 0.8;
-    (this.sky.material as THREE.ShaderMaterial).uniforms.night.value = night;
-    this.sun.intensity = 2.6 - night * 1.7;
-    this.scene.environmentIntensity = 0.95 - night * 0.35;
-    if (this.scene.fog instanceof THREE.Fog)
-      this.scene.fog.color.copy(this.fogDay).lerp(this.fogNight, night);
+
+    // Cleanly switch between the indoor 3D architectural Garage and the outdoor Pacific Coast Highway.
+    this.garageShowroom.root.visible = inGarage;
+    this.sky.visible = !inGarage;
+    this.outdoorTerrain.visible = !inGarage;
+    this.road.visible = !inGarage;
+    this.scenery.visible = !inGarage;
+    this.outdoorHemi.visible = !inGarage;
+    this.sun.visible = !inGarage;
+    this.outdoorRim.visible = !inGarage;
+    this.scene.background = inGarage ? this.garageBg : null;
+    this.scene.fog = inGarage ? this.garageFog : this.outdoorFog;
+    const desiredEnv = inGarage ? this.studioEnvTarget : this.environmentTarget;
+    if (desiredEnv && this.scene.environment !== desiredEnv.texture) {
+      this.scene.environment = desiredEnv.texture;
+    }
+    if (inGarage) {
+      this.garageShowroom.animate(this.elapsed);
+      this.scene.environmentIntensity = 0.58;
+      this.renderer.toneMappingExposure = 0.92;
+      // Keep hardware post-process bloom surgical inside the studio so chrome/metallic paint & turntable never wash out
+      this.bloom.strength = 0.04;
+      this.bloom.radius = 0.2;
+      this.bloom.threshold = 2.6;
+    } else {
+      (this.sky.material as THREE.ShaderMaterial).uniforms.night.value = night;
+      this.sun.intensity = 2.6 - night * 1.7;
+      this.scene.environmentIntensity = 0.95 - night * 0.35;
+      this.renderer.toneMappingExposure = 1;
+      this.bloom.strength = 0.28;
+      this.bloom.radius = 0.5;
+      this.bloom.threshold = 1.4;
+      this.outdoorFog.color.copy(this.fogDay).lerp(this.fogNight, night);
+    }
     updatePlayerPosition(this.player.position, state, dt);
     const rollAngle = rollVisualAngle(state.rollDirection, state.roll, state.rollDuration);
     const lean = menu
@@ -507,42 +653,60 @@ export class GameRenderer {
       (flame.material as THREE.MeshBasicMaterial).opacity = fly ? 0.8 : 0.35;
     }
     if (moving) spinWheels(this.wheels, dt * state.speed);
-    this.shadow.position.set(this.player.position.x, 0.018, 0);
+    if (inGarage) {
+      // Plant the car cleanly on top of the motorized 3D Garage turntable deck.
+      this.player.position.set(0, GARAGE_DIMENSIONS.turntableHeight, 0);
+      this.garageShowroom.turntableSpinGroup.rotation.y = this.player.rotation.y;
+    }
+    const groundShadowY = inGarage ? GARAGE_DIMENSIONS.turntableHeight + 0.008 : 0.018;
+    this.shadow.position.set(this.player.position.x, groundShadowY, 0);
     const shadowScale = 1 + state.y * 0.07;
     this.shadow.scale.set(shadowScale, shadowScale, 1);
     (this.shadow.material as THREE.MeshBasicMaterial).opacity = Math.max(
-      0.08,
-      0.55 - state.y * 0.03,
+      0.1,
+      (inGarage ? 0.68 : 0.84) - state.y * 0.045,
     );
     this.shield.visible = state.shield > 0;
     this.shield.rotation.y += dt;
     if (menu) {
       const portrait = this.camera.aspect < 0.8;
-      const target = this.targetCamera.set(
-        garage ? 5.2 : 5.5,
-        garage ? 2.6 : 2.4,
-        garage ? 6.5 : 6.2,
-      );
-      // Narrower than 16:10, back off so the turntable car stays clear of the screen edge.
-      target.multiplyScalar(THREE.MathUtils.clamp(1.6 / this.camera.aspect, 1, 1.25));
-      // Portrait stacks the menu over a showroom sheet: centre the car between them, a little
-      // below the middle under the hero copy and higher (seen from above) over the paint shop.
-      if (portrait) target.set(9, garage ? 8.4 : 6.2, 15.2);
-      // RIMS tab: dolly in low and centre the car so the wheels fill the frame.
-      const wheels = garage && this.showroomFocus === 'wheels';
-      // Portrait keeps its height so the car stays in the clear band above the paint sheet.
-      if (wheels) target.set(target.x * 0.62, portrait ? target.y : 1.15, target.z * 0.62);
-      // The paint shop swings round to the sun side: facing the low sun backlit the paint and
-      // bloomed chrome, so colours are judged front-lit instead. Orbiting by angle rather than a
-      // straight lerp keeps the camera clear of the car on the way round, and the aim turns with
-      // it so the car keeps its place in the frame.
+      const wheels = inGarage && this.showroomFocus === 'wheels';
+      let target: THREE.Vector3;
+      let aimX: number;
+      let aimY: number;
+      let aimZ: number;
+      let desiredFov = 48;
+      if (inGarage) {
+        const gPose = computeGarageCameraPose(
+          this.camera.aspect,
+          wheels,
+          this.showroomDrawerOpen,
+        );
+        target = this.targetCamera.copy(gPose.position);
+        aimX = gPose.aimX;
+        aimY = gPose.aimY;
+        aimZ = gPose.aimZ;
+        desiredFov = gPose.fov;
+      } else {
+        target = this.targetCamera.set(5.5, 2.4, 6.2);
+        target.multiplyScalar(THREE.MathUtils.clamp(1.6 / this.camera.aspect, 1, 1.25));
+        if (portrait) target.set(6.8, 4.2, 11.4);
+        aimX = portrait ? 0 : -3.8;
+        aimY = portrait ? 1.9 : 0.65;
+        aimZ = portrait ? 0 : -0.3;
+      }
+      // Crisp studio camera cut when switching between outdoor highway and indoor 3D garage;
+      // smooth orbital dolly inside the garage (e.g. toggling BODY <-> RIMS).
       const pos = this.camera.position;
-      const ease = 1 - Math.exp(-dt * 2.5);
+      const cut = inGarage !== wasInGarage;
+      const ease = cut ? 1 : 1 - Math.exp(-dt * (inGarage ? 4.2 : 2.5));
       const base = Math.atan2(target.x, target.z);
       let angle = Math.atan2(pos.x, pos.z);
-      const goal = base + (garage ? 2.35 : 0);
-      angle +=
-        (THREE.MathUtils.euclideanModulo(goal - angle + Math.PI, Math.PI * 2) - Math.PI) * ease;
+      const goal = base + (inGarage ? 2.35 : 0);
+      angle = cut
+        ? goal
+        : angle +
+          (THREE.MathUtils.euclideanModulo(goal - angle + Math.PI, Math.PI * 2) - Math.PI) * ease;
       const radius = THREE.MathUtils.lerp(
         Math.hypot(pos.x, pos.z),
         Math.hypot(target.x, target.z),
@@ -553,16 +717,13 @@ export class GameRenderer {
         THREE.MathUtils.lerp(pos.y, target.y, ease),
         Math.cos(angle) * radius,
       );
-      const aimX = portrait ? 0 : wheels ? -1.6 : garage ? -3.9 : -4.5;
-      const aimZ = portrait ? 0 : -0.3;
       const turn = angle - base;
       this.camera.lookAt(
         aimX * Math.cos(turn) + aimZ * Math.sin(turn),
-        // Portrait: the aim follows the camera height so switching panels pans smoothly.
-        portrait ? THREE.MathUtils.clamp(1.6 - (pos.y - 6.2) * 2, -2.8, 1.6) : wheels ? 0.4 : 0.65,
+        aimY,
         aimZ * Math.cos(turn) - aimX * Math.sin(turn),
       );
-      this.camera.fov = 48;
+      this.camera.fov = desiredFov;
     } else {
       const height = state.y;
       const pose = gameplayRoadCamera(
@@ -609,7 +770,7 @@ export class GameRenderer {
     this.streaks.visible = state.boosting && moving;
     this.streaks.position.set(state.x, state.y, (this.elapsed * 80) % 50);
     this.lastStatus = state.status;
-    if (this.quality === 'high') this.composer.render();
+    if (this.quality === 'high' && !this.isSoftwareGl) this.composer.render();
     else this.renderer.render(this.scene, this.camera);
   }
 
@@ -667,14 +828,14 @@ export class GameRenderer {
     );
     ground.rotation.x = -Math.PI / 2;
     ground.position.set(0, -8, -400);
-    this.scene.add(ground);
+    this.outdoorTerrain.add(ground);
     const ocean = new THREE.Mesh(
       new THREE.PlaneGeometry(1200, 2200),
       new THREE.MeshStandardMaterial({ color: '#587579', metalness: 0.2, roughness: 0.45 }),
     );
     ocean.rotation.x = -Math.PI / 2;
     ocean.position.set(-660, -6.5, -400);
-    this.scene.add(ocean);
+    this.outdoorTerrain.add(ocean);
   }
 
   private buildScenery(mode: RoadModeId, laneCount: number) {
@@ -774,7 +935,7 @@ export class GameRenderer {
       );
       hill.position.set(-450 + i * 95, -18, -690 - rand() * 300);
       hill.rotation.y = rand() * 6;
-      this.scene.add(hill);
+      this.outdoorTerrain.add(hill);
     }
     for (let i = 0; i < GANTRY_LAYOUT.count; i++)
       this.scenery.add(
@@ -1261,8 +1422,12 @@ export class GameRenderer {
     this.environmentGenerator?.dispose();
     this.environmentGenerator = null;
     this.scene.environment = null;
-    this.environmentTarget?.dispose();
+    if (this.environmentTarget && this.environmentTarget !== this.studioEnvTarget) {
+      this.environmentTarget.dispose();
+    }
     this.environmentTarget = null;
+    this.studioEnvTarget?.dispose();
+    this.studioEnvTarget = null;
     this.disposeObjects(
       [
         this.scene,
@@ -1272,6 +1437,7 @@ export class GameRenderer {
       ],
       this.textures,
     );
+    if (this.afterDrawTimer) window.clearTimeout(this.afterDrawTimer);
     this.renderer.dispose();
     this.scene.clear();
     this.entityMeshes.clear();
