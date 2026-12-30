@@ -1043,3 +1043,21 @@ test('NPCs slow behind grounded barricades instead of driving through them', () 
       assert.ok(car.z - barrier.z >= (trafficBounds(car.variant).length + 0.85) / 2 + 6.9);
   }
 });
+
+test('braking on the road slows below cruise, sets braking state, and steering tracks lane turns', () => {
+  const game = playing();
+  const cruise = game.state.speed;
+  advance(game, 0.6, controls({ dive: true }));
+  assert.equal(game.state.braking, true);
+  assert.ok(game.state.speed < cruise - 6, 'holding brake slows the car on the road');
+  advance(game, 1.2, controls());
+  assert.equal(game.state.braking, false);
+  assert.ok(game.state.speed > cruise - 3, 'releasing brake accelerates back toward cruise');
+
+  game.update(1 / 60, controls({ right: true }));
+  advance(game, 0.12, controls({ right: true }));
+  assert.ok(game.state.steer > 0.3, 'turning right produces positive steering angle');
+  advance(game, 0.8, controls());
+  assert.ok(Math.abs(game.state.steer) < 0.05, 'steering self-centers after completing lane change');
+});
+
