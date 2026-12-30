@@ -6,6 +6,7 @@ import './style.css';
 import { Simulation, EMPTY_CONTROLS, type Controls } from './game/simulation';
 import { GameRenderer } from './game/renderer';
 import { GameAudio } from './game/audio';
+import { CrashAssetPreloader, type CrashPreloadSnapshot } from './game/crash-preload';
 import { CONTROL_CODES, keyAction } from './game/keyboard';
 import { GestureInput } from './game/gestures';
 import {
@@ -311,6 +312,17 @@ document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
     <div class="touch-actions"><button data-control="rollLeft" aria-label="Roll left">${icon('roll')}<span>ROLL L</span></button><button data-control="dive" aria-label="Brake or dive">${icon('down')}<span>BRAKE</span></button><button data-control="rollRight" aria-label="Roll right">${icon('roll')}<span>ROLL R</span></button><button class="touch-fly" data-control="fly" aria-label="Hold to fly">${icon('up')}<span>FLY</span></button><button data-control="accelerate" aria-label="Boost">${icon('bolt')}<span>BOOST</span></button></div>
   </div>
   <div class="impact-flash" id="impact-flash" aria-hidden="true"></div>
+  <div class="crash-loader" id="crash-loader" role="status" aria-live="polite" aria-hidden="true">
+    <div class="crash-loader-head">
+      <span class="crash-spinner" aria-hidden="true"></span>
+      <div class="crash-loader-copy">
+        <span class="crash-loader-title">IMPACT SEQUENCE</span>
+        <b id="crash-loader-stage">PREPARING ASSETS</b>
+      </div>
+      <strong class="crash-loader-pct" id="crash-loader-pct">0%</strong>
+    </div>
+    <div class="crash-loader-track"><i id="crash-loader-fill"></i></div>
+  </div>
 
   <dialog id="help-dialog" class="panel-dialog help-dialog">
     <button class="dialog-close icon-button" aria-label="Close how to play">${icon('close')}</button>
@@ -399,15 +411,102 @@ function track(name: typeof currentTrack, reset = false) {
   if (reset) music.currentTime = 0;
   if (prefs.sound && audioStarted) void music.play().catch(() => {});
 }
+const crashVoiceCache = new Map<string, string>();
 const speak = (name: string, force = false) => {
   if (!prefs.sound || (!force && performance.now() - lastVoice < 5500)) return;
   lastVoice = performance.now();
   const count = ['start', 'closeCall', 'combo', 'roll', 'crash'].includes(name) ? 2 : 1;
   const use = voiceUses.get(name) ?? 0;
   voiceUses.set(name, use + 1);
-  voice.src = assetPath(`voice/${name}_${use % count}.mp3`);
+  const clipKey = `voice/${name}_${use % count}.mp3`;
+  voice.src = crashVoiceCache.get(clipKey) ?? assetPath(clipKey);
   void voice.play().catch(() => {});
 };
+
+const preloadCrashVoiceClips = async () => {
+  await Promise.all(
+    ['voice/crash_0.mp3', 'voice/crash_1.mp3'].map(async (clipKey) => {
+      if (crashVoiceCache.has(clipKey)) return;
+      const response = await fetch(assetPath(clipKey));
+      if (!response.ok) return;
+      const blob = await response.blob();
+      crashVoiceCache.set(clipKey, URL.createObjectURL(blob));
+    }),
+  );
+};
+
+const nextAnimationFrame = () =>
+  new Promise<void>((resolve) => {
+    requestAnimationFrame(() => resolve());
+  });
+
+const crashPreloader = new CrashAssetPreloader(
+  [
+    {
+      id: 'textures',
+      label: 'UPLOADING CRASH TEXTURES',
+      weight: 25,
+      run: () => scene.preloadCrashTextures(),
+    },
+    {
+      id: 'audio',
+      label: 'BUFFERING IMPACT AUDIO',
+      weight: 20,
+      run: preloadCrashVoiceClips,
+    },
+    {
+      id: 'shaders',
+      label: 'COMPILING CRASH SHADERS',
+      weight: 35,
+      run: () => scene.preloadCrashShaders(),
+    },
+    {
+      id: 'gpu-pass',
+      label: 'WARMING SPRITES & DEBRIS',
+      weight: 20,
+      run: () => scene.preloadCrashGpuPass(),
+    },
+  ],
+  {
+    backgroundYield: () =>
+      new Promise<void>((resolve) => {
+        setTimeout(() => requestAnimationFrame(() => resolve()), 40);
+      }),
+    priorityYield: nextAnimationFrame,
+  },
+);
+
+let crashLoaderHideTimer: ReturnType<typeof setTimeout> | undefined;
+function syncCrashLoader(snap: CrashPreloadSnapshot) {
+  const pct = Math.round(snap.progress * 100);
+  const loader = $('#crash-loader');
+  $('#crash-loader-stage').textContent = snap.ready ? 'IMPACT READY' : snap.stageLabel;
+  $('#crash-loader-pct').textContent = `${pct}%`;
+  $('#crash-loader-fill').style.transform = `scaleX(${Math.max(0.06, snap.progress)})`;
+  loader.classList.toggle('ready', snap.ready);
+  document.body.dataset.crashPreload = snap.status;
+  document.body.dataset.crashPreloadPct = String(pct);
+}
+function hideCrashLoader() {
+  if (crashLoaderHideTimer) {
+    clearTimeout(crashLoaderHideTimer);
+    crashLoaderHideTimer = undefined;
+  }
+  const loader = $('#crash-loader');
+  loader.classList.remove('active');
+  loader.setAttribute('aria-hidden', 'true');
+}
+function showCrashLoader() {
+  if (crashLoaderHideTimer) {
+    clearTimeout(crashLoaderHideTimer);
+    crashLoaderHideTimer = undefined;
+  }
+  const loader = $('#crash-loader');
+  syncCrashLoader(crashPreloader.snapshot());
+  loader.classList.add('active');
+  loader.setAttribute('aria-hidden', 'false');
+}
+crashPreloader.subscribe(syncCrashLoader);
 
 const keys = new Set<string>();
 const pointers = new Map<number, keyof Controls>();
@@ -418,7 +517,7 @@ let garageDrawer: GarageDrawer = 'none';
 let runPanel: MenuPanel = 'drive';
 let lastStatus = sim.state.status;
 let toastUntil = 0;
-let resultTimeout: ReturnType<typeof setTimeout> | undefined;
+let resultsShown = false;
 let showroomDrag: { id: number; x: number; time: number } | null = null;
 function endShowroomDrag() {
   if (!showroomDrag) return;
@@ -776,7 +875,8 @@ function setSound(enabled: boolean) {
 }
 function startRun() {
   if (sim.state.status === 'menu') runPanel = panel;
-  if (resultTimeout) clearTimeout(resultTimeout);
+  resultsShown = false;
+  hideCrashLoader();
   closeDialogs();
   clearInput();
   sim.start(sim.state.status === 'menu' ? prefs.runOptions : sim.state.options);
@@ -815,7 +915,8 @@ function resumeRun() {
   if (prefs.sound) void music.play().catch(() => {});
 }
 function goHome() {
-  if (resultTimeout) clearTimeout(resultTimeout);
+  resultsShown = false;
+  hideCrashLoader();
   closeDialogs();
   clearInput();
   sim.menu();
@@ -850,10 +951,20 @@ function toast(title: string, subtitle = '') {
 function crash() {
   clearInput();
   music.pause();
+  document.body.dataset.state = bodyStateFor(sim.state.status);
+  const alreadyReady = crashPreloader.snapshot().ready;
+  showCrashLoader();
+  crashPreloader.prioritize();
+  void crashPreloader.preload().then(() => {
+    if (sim.state.status !== 'crashed') return;
+    crashLoaderHideTimer = setTimeout(() => {
+      hideCrashLoader();
+    }, alreadyReady ? 240 : 180);
+  });
   speak('crash', true);
   audio.play('crash');
   $('#impact-flash').classList.add('active');
-  setTimeout(() => $('#impact-flash').classList.remove('active'), 240);
+  setTimeout(() => $('#impact-flash').classList.remove('active'), 320);
   const s = sim.state;
   const previousRecord = runRecordFor(prefs.runRecords, s.options);
   const newBest = s.score > previousRecord.bestScore;
@@ -871,9 +982,7 @@ function crash() {
   $('#result-run-label').textContent = runLabel(s.options).toUpperCase();
   $('#result-best').textContent =
     `BEST ${number(runRecordFor(prefs.runRecords, s.options).bestScore)} PTS / PEAK CHAIN ×${peakCombo}`;
-  resultTimeout = setTimeout(() => {
-    if (sim.state.status === 'crashed') $<HTMLDialogElement>('#results-dialog').showModal();
-  }, 700);
+  resultsShown = false;
 }
 
 $('#start').addEventListener('click', openRunSetup);
@@ -1200,7 +1309,15 @@ function frame(now: number) {
   }
   if (s.status === 'crashed' && lastStatus !== 'crashed') crash();
   lastStatus = s.status;
-  scene.update(s, dt, panel === 'garage');
+  scene.update(s, dt, panel === 'garage', crashPreloader.snapshot().ready);
+  const crashInfo = scene.getCrashTelemetry();
+  if (crashInfo.bounceEvents > 0) audio.play('scrape');
+  document.body.dataset.crashPhase = crashInfo.phase;
+  document.body.dataset.crashBounces = String(crashInfo.bounces);
+  if (s.status === 'crashed' && !resultsShown && crashInfo.readyForResults) {
+    resultsShown = true;
+    $<HTMLDialogElement>('#results-dialog').showModal();
+  }
   audio.update(s.status === 'playing' ? s.speed : 0, s.boosting, s.y > 1);
   if (now - lastHud > 65 && s.status !== 'menu') {
     hud.score.textContent = number(s.score);
@@ -1279,9 +1396,29 @@ if (loadingCar) {
   $('#stage-loader-name').textContent = carById(loadingCar).name;
 }
 setSound(prefs.sound);
+const startParams = new URLSearchParams(window.location.search);
+// Preload crash textures, voice clips, shaders, and GPU sprites in the background before any impact occurs.
+if (startParams.get('defercrashpreload') !== '1') {
+  void crashPreloader.preload();
+}
+if (startParams.get('autostart') === '1') {
+  startRun();
+  if (startParams.get('testcrash') === '1') {
+    const firstTraffic = sim.state.entities.find((e) => e.kind === 'traffic');
+    if (firstTraffic) {
+      firstTraffic.lane = sim.state.lane;
+      firstTraffic.x = sim.state.x + 0.65;
+      firstTraffic.z = -8;
+      firstTraffic.speed = 10;
+    }
+  }
+}
 requestAnimationFrame(frame);
 
 window.addEventListener('pagehide', () => {
+  hideCrashLoader();
+  for (const url of crashVoiceCache.values()) URL.revokeObjectURL(url);
+  crashVoiceCache.clear();
   music.pause();
   voice.pause();
   audio.dispose();
