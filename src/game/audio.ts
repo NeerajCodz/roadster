@@ -106,8 +106,22 @@ export class GameAudio {
           this.noiseBurst(0.2, 0.065, 1800, 'bandpass');
           break;
         case 'crash':
-          this.noiseBurst(0.6, 0.2, 480, 'lowpass');
-          this.tone(85, 26, 0.5, 0.06);
+          // Sub-bass chassis crunch + broadband metal crumple + shattering glass + skid tail.
+          this.tone(112, 22, 0.58, 0.11);
+          this.tone(64, 18, 0.46, 0.08, 0.02);
+          this.noiseBurst(0.72, 0.24, 520, 'lowpass');
+          this.noiseBurst(0.42, 0.14, 1350, 'bandpass');
+          // Staggered shattering tempered glass micro-tinkles.
+          this.tone(3600, 2100, 0.09, 0.026, 0.03);
+          this.tone(4850, 2900, 0.11, 0.022, 0.07);
+          this.tone(5900, 3400, 0.08, 0.018, 0.12);
+          this.tone(4200, 1950, 0.12, 0.016, 0.18);
+          break;
+        case 'scrape':
+          // Secondary tumbling bounce thud & metallic asphalt scrape.
+          this.tone(78, 28, 0.26, 0.065);
+          this.noiseBurst(0.32, 0.11, 980, 'bandpass');
+          this.noiseBurst(0.24, 0.08, 360, 'lowpass');
           break;
         case 'click':
           this.tone(680, 620, 0.045, 0.025);
