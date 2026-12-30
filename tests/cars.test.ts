@@ -21,24 +21,30 @@ import {
 const roadster = carById('roadster');
 const concept = carById('concept');
 
-test('a valid stored look is kept, including upper-case hex and the factory sentinel', () => {
-  assert.deepEqual(sanitizeLook({ body: '#D7ED65', finish: 'satin', rim: FACTORY }, roadster), {
-    body: '#D7ED65',
-    finish: 'satin',
-    rim: FACTORY,
-  });
+test('a valid stored look is kept, including upper-case hex, rimDesign, and the factory sentinel', () => {
+  assert.deepEqual(
+    sanitizeLook({ body: '#D7ED65', finish: 'satin', rim: FACTORY, rimDesign: 'mesh' }, roadster),
+    {
+      body: '#D7ED65',
+      finish: 'satin',
+      rim: FACTORY,
+      rimDesign: 'mesh',
+    },
+  );
   assert.deepEqual(sanitizeLook({ body: FACTORY, finish: 'factory', rim: '#9a6b3c' }, concept), {
     body: FACTORY,
     finish: 'factory',
     rim: '#9a6b3c',
+    rimDesign: 'stock',
   });
 });
 
 test('bad colours fall back to the car default field by field', () => {
   for (const bad of ['#zzzzzz', 'red', '#12345', '#1234567', '', 42, null, ['#ffffff']]) {
-    const look = sanitizeLook({ body: bad, finish: 'gloss', rim: bad }, concept);
+    const look = sanitizeLook({ body: bad, finish: 'gloss', rim: bad, rimDesign: 'invalid' }, concept);
     assert.equal(look.body, concept.look.body, `body ${String(bad)}`);
     assert.equal(look.rim, concept.look.rim, `rim ${String(bad)}`);
+    assert.equal(look.rimDesign, 'stock', 'invalid rimDesign falls back to stock');
     assert.equal(look.finish, 'gloss', 'a valid finish survives a bad colour');
   }
 });
