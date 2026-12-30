@@ -27,7 +27,9 @@ import {
   type RunOptions,
   type ResolvedRunOptions,
 } from './run-settings';
+import type { CrashImpact } from './crash-physics';
 
+export type { CrashImpact };
 export type GameStatus = 'menu' | 'playing' | 'paused' | 'crashed';
 export type PickupKind = 'bolt' | 'air' | 'shield' | 'magnet' | 'double' | 'rocket';
 export interface Entity {
@@ -73,6 +75,8 @@ export interface GameState {
   rampPitch: number;
   rollCooldown: number;
   boosting: boolean;
+  braking: boolean;
+  steer: number;
   combo: number;
   comboTimer: number;
   shield: number;
@@ -83,6 +87,7 @@ export interface GameState {
   entities: Entity[];
   events: GameEvent[];
   nearMisses: number;
+  crash: CrashImpact | null;
 }
 export interface Controls {
   left: boolean;
@@ -128,6 +133,8 @@ const freshState = (
   rampPitch: 0,
   rollCooldown: 0,
   boosting: false,
+  braking: false,
+  steer: 0,
   combo: 1,
   comboTimer: 0,
   shield: 0,
@@ -138,6 +145,7 @@ const freshState = (
   entities: [],
   events: [],
   nearMisses: 0,
+  crash: null,
 });
 
 const ROLL_DURATION = 0.65;
@@ -466,14 +474,17 @@ export class Simulation {
     s.time += dt;
     this.rampReservations = this.rampReservations.filter((runway) => runway.end >= s.time);
     const cruise = this.rules.cruiseSpeed + Math.min(this.rules.speedRamp, s.distance / 2200);
-    s.boosting = controls.accelerate || s.rocket > 0;
+    s.boosting = (controls.accelerate && !controls.dive) || s.rocket > 0;
+    s.braking = controls.dive && s.rocket === 0 && !controls.accelerate;
     const targetSpeed =
       s.rocket > 0
         ? this.rules.rocketSpeed
-        : controls.accelerate
+        : s.boosting
           ? cruise + this.rules.boostSpeed
-          : cruise;
-    s.speed = approach(s.speed, targetSpeed, 1.9, dt);
+          : s.braking && s.y <= 0.25
+            ? cruise * 0.62
+            : cruise;
+    s.speed = approach(s.speed, targetSpeed, s.braking ? 3.8 : 1.9, dt);
     const travel = s.speed * dt;
     const previousDistance = s.distance;
     s.distance += travel;
@@ -490,6 +501,16 @@ export class Simulation {
     s.score += travel * 0.6 * s.combo * (s.double > 0 ? 2 : 1) * this.rules.scoreMultiplier;
     const previousX = s.x;
     s.x = approach(s.x, s.lane * LANE_WIDTH, 11, dt);
+    const laneDelta = s.lane * LANE_WIDTH - s.x;
+    const steerInput =
+      controls.left !== controls.right ? (controls.right ? 0.55 : -0.55) : 0;
+    const targetSteer = clamp(
+      laneDelta / (LANE_WIDTH * 0.58) + (Math.abs(laneDelta) < 0.08 ? steerInput : 0),
+      -1,
+      1,
+    );
+    s.steer = approach(s.steer, targetSteer, 18, dt);
+    if (Math.abs(s.steer) < 1e-4) s.steer = 0;
     const previousY = s.y;
     this.moveVertically(dt, controls, this.roofFloor());
     if (this.rampId === null) {
@@ -571,8 +592,26 @@ export class Simulation {
           entity.passed = true;
           s.events.push({ type: 'shield', label: 'SHIELD SAVE' });
         } else {
+          const oncoming = entity.kind === 'traffic' && entity.direction === -1;
+          const relSpeed = oncoming
+            ? s.speed + Math.abs(entity.speed ?? trafficSpec(entity.variant).cruiseSpeed)
+            : Math.max(18, s.speed - Math.max(0, entity.speed ?? 0));
           s.status = 'crashed';
           s.boosting = false;
+          s.braking = false;
+          s.crash = {
+            kind: entity.kind === 'barrier' ? 'barrier' : 'traffic',
+            entityId: entity.id,
+            lateralOffset: s.x - entity.x,
+            impactSpeed: relSpeed,
+            playerX: s.x,
+            playerY: s.y,
+            playerVy: s.vy,
+            obstacleX: entity.x,
+            obstacleY: entity.y,
+            obstacleZ: entity.z,
+            oncoming,
+          };
           s.events.push({ type: 'crash', label: 'RUN ENDED' });
           break;
         }
@@ -692,6 +731,20 @@ export class Simulation {
         } else {
           s.status = 'crashed';
           s.boosting = false;
+          s.braking = false;
+          s.crash = {
+            kind: 'gantry',
+            entityId: null,
+            lateralOffset: s.x,
+            impactSpeed: Math.max(30, s.speed),
+            playerX: s.x,
+            playerY: s.y,
+            playerVy: s.vy,
+            obstacleX: 0,
+            obstacleY: layout.panel.y,
+            obstacleZ: -1.6,
+            oncoming: false,
+          };
           s.events.push({ type: 'crash', label: 'RUN ENDED' });
           return;
         }
