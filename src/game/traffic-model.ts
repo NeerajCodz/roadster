@@ -89,43 +89,44 @@ function materials(spec: TrafficVehicleSpec) {
   const paint = new THREE.MeshPhysicalMaterial({
     name: spec.livery === 'none' ? 'Paint' : 'ServicePaint',
     color: service[spec.livery] ?? '#9fadb2',
-    metalness: 0.6,
-    roughness: 0.28,
-    clearcoat: 0.9,
-    clearcoatRoughness: 0.2,
+    metalness: 0.65,
+    roughness: 0.24,
+    clearcoat: 1,
+    clearcoatRoughness: 0.14,
   });
-  const trim = new THREE.MeshStandardMaterial({ name: 'Trim', color: '#252d2f', roughness: 0.76 });
+  const trim = new THREE.MeshStandardMaterial({ name: 'Trim', color: '#202628', roughness: 0.78 });
   const glass = new THREE.MeshPhysicalMaterial({
     name: 'Glazing',
-    color: '#1f3541',
-    metalness: 0.32,
-    roughness: 0.12,
+    color: '#172933',
+    metalness: 0.28,
+    roughness: 0.07,
     clearcoat: 1,
+    clearcoatRoughness: 0.06,
   });
   const chrome = new THREE.MeshStandardMaterial({
     name: 'Chrome',
-    color: '#a5aeb0',
-    metalness: 0.9,
-    roughness: 0.28,
+    color: '#bcc4c7',
+    metalness: 0.94,
+    roughness: 0.2,
   });
   const rubber = new THREE.MeshStandardMaterial({
     name: 'Tire',
-    color: '#151a1b',
-    roughness: 0.96,
+    color: '#131618',
+    roughness: 0.94,
   });
   const brake = new THREE.MeshStandardMaterial({
     name: 'Brake',
-    color: '#ad2418',
-    emissive: '#c32919',
-    emissiveIntensity: 0.3,
-    roughness: 0.3,
+    color: '#9e1c14',
+    emissive: '#ff1f12',
+    emissiveIntensity: 0.45,
+    roughness: 0.24,
   });
   const head = new THREE.MeshStandardMaterial({
     name: 'Headlights',
-    color: '#f2efdb',
-    emissive: '#ffecc7',
-    emissiveIntensity: 0.9,
-    roughness: 0.15,
+    color: '#f7f4e4',
+    emissive: '#fff1cc',
+    emissiveIntensity: 1.35,
+    roughness: 0.12,
   });
   const cargo = new THREE.MeshStandardMaterial({
     name: 'Cargo',
@@ -397,9 +398,16 @@ function addWheels(root: THREE.Group, s: TrafficVehicleSpec, m: Materials) {
       wheel.add(tire);
       const rimBatch = new Batch();
       rimBatch.add(
-        new THREE.CylinderGeometry(r * 0.57, r * 0.57, w * 0.85, 16),
+        new THREE.CylinderGeometry(r * 0.56, r * 0.56, w * 0.85, 16),
         m.chrome,
         [0, 0, 0],
+        euler(0, 0, Math.PI / 2),
+      );
+      // Ventilated brake rotor tucked behind the spokes.
+      rimBatch.add(
+        new THREE.CylinderGeometry(r * 0.48, r * 0.48, w * 0.14, 16),
+        m.trim,
+        [side * w * 0.24, 0, 0],
         euler(0, 0, Math.PI / 2),
       );
       for (const face of [-1, 1]) {
@@ -409,6 +417,13 @@ function addWheels(root: THREE.Group, s: TrafficVehicleSpec, m: Materials) {
           m.chrome,
           [x, 0, 0],
           euler(0, Math.PI / 2, 0),
+        );
+        // Center hub cap.
+        rimBatch.add(
+          new THREE.CylinderGeometry(r * 0.14, r * 0.16, w * 0.06, 12),
+          m.trim,
+          [x, 0, 0],
+          euler(0, 0, Math.PI / 2),
         );
         for (let spoke = 0; spoke < 6; spoke++) {
           const a = (spoke * Math.PI) / 3;
@@ -426,6 +441,7 @@ function addWheels(root: THREE.Group, s: TrafficVehicleSpec, m: Materials) {
         }
       }
       rimBatch.flush(wheel);
+      wheel.rotation.order = 'YXZ';
       root.add(wheel);
     }
 }
@@ -876,6 +892,7 @@ export function animateTrafficVehicle(
   const dt = Math.max(0, Math.min(0.1, time - state.time));
   state.time = time;
   for (const wheel of state.wheels) {
+    wheel.rotation.order = 'YXZ';
     wheel.rotation.x -= (dt * speed) / (Number(wheel.userData.radius) || 0.35);
     if (wheel.userData.frontAxle) wheel.rotation.y = steer;
   }
