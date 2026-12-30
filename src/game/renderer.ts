@@ -16,6 +16,14 @@ import {
   type SuspensionPose,
   type WheelRig,
 } from './vehicle';
+import {
+  computeCrashCameraPose,
+  computeCrashLighting,
+  createCrashSimulation,
+  stepCrashSimulation,
+  type CrashImpact,
+  type CrashSimulation,
+} from './crash-physics';
 import { carById, FACTORY, FINISH_PARAMS, type CarLook } from './cars';
 import { buildProceduralCarModel, isProceduralModelPath } from './car-models';
 import { applyRimDesignToCar } from './rim-designs';
@@ -117,6 +125,18 @@ export class GameRenderer {
   private activeWingBrakeMat!: THREE.MeshStandardMaterial;
   private activeWingStruts: THREE.Mesh[] = [];
   private tireBumpTexture: THREE.Texture | null = null;
+  private crashSim: CrashSimulation | null = null;
+  private crashGroup!: THREE.Group;
+  private crashShockwave!: THREE.Mesh;
+  private crashShockwaveMat!: THREE.MeshBasicMaterial;
+  private crashEmberSprite!: THREE.Sprite;
+  private crashFlashLight!: THREE.PointLight;
+  private crashPaintMat!: THREE.MeshPhysicalMaterial;
+  private crashDebrisMeshes: THREE.Object3D[] = [];
+  private crashSparkMeshes: THREE.Mesh[] = [];
+  private crashSmokeSprites: THREE.Sprite[] = [];
+  private crashTextures: THREE.Texture[] = [];
+  private crashTempTarget = new THREE.Vector3();
   private shadow: THREE.Mesh;
   private shield: THREE.Mesh;
   private streaks: THREE.LineSegments;
@@ -303,6 +323,9 @@ export class GameRenderer {
     this.player.add(this.shield);
     this.streaks = this.createStreaks();
     this.scene.add(this.streaks);
+    this.crashGroup = this.buildCrashEffects();
+    this.crashGroup.visible = false;
+    this.scene.add(this.crashGroup);
     this.composer = new EffectComposer(this.renderer);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
     this.bloom = new UnrealBloomPass(new THREE.Vector2(1280, 720), 0.28, 0.5, 1.4);
@@ -606,15 +629,43 @@ export class GameRenderer {
     }
   }
 
-  update(state: GameState, dt: number, garage = false) {
+  getCrashTelemetry() {
+    const cs = this.crashSim;
+    return {
+      phase: cs?.phase ?? '',
+      bounces: cs?.bounces ?? 0,
+      bounceEvents: cs?.bounceEvents ?? 0,
+      realTime: cs?.realTime ?? 0,
+      readyForResults: Boolean(cs && (cs.phase === 'settled' || cs.realTime >= 2.35)),
+    };
+  }
+
+  private resetCrashEffects() {
+    if (!this.crashSim) return;
+    this.crashSim = null;
+    this.crashGroup.visible = false;
+    this.crashFlashLight.intensity = 0;
+    this.camera.up.set(0, 1, 0);
+    this.player.rotation.order = 'XYZ';
+    // Restore car chassis deformation and any detached front wheel hub.
+    const baseScale = this.loadedModel ? 1 : 1.08;
+    this.car.scale.setScalar(baseScale);
+    this.car.position.set(0, 0, 0);
+    this.car.rotation.set(0, 0, 0);
+    for (const wheel of this.wheelRig.all) wheel.visible = true;
+  }
+
+  update(state: GameState, dt: number, garage = false, crashAssetsReady = true) {
     if (this.disposed) return;
     dt = Number.isFinite(dt) ? THREE.MathUtils.clamp(dt, 0, 0.1) : 0;
     this.elapsed += dt;
     const menu = state.status === 'menu';
     const moving = state.status === 'playing';
+    const crashed = state.status === 'crashed';
     const wasInGarage = this.inGarage;
     const inGarage = menu && garage;
     this.inGarage = inGarage;
+    if (!crashed && this.crashSim) this.resetCrashEffects();
     this.setRoadMode(state.options?.mode ?? 'normal', state.options?.laneCount);
     const travel = menu ? this.elapsed * 2 : state.distance;
     const roadOffset = travel % ROAD_MARKING_PERIOD;
@@ -656,6 +707,120 @@ export class GameRenderer {
       this.outdoorFog.color.copy(this.fogDay).lerp(this.fogNight, night);
     }
 
+    if (crashed) {
+      // If impact happened before background preload finished, hold an active live frame
+      // with subtle impact flash/vibration while the themed crash loader finishes remaining stages.
+      if (!this.crashSim && !crashAssetsReady) {
+        this.crashFlashLight.intensity = 4 + Math.sin(this.elapsed * 32) * 2;
+        this.crashFlashLight.position.set(state.x, Math.max(0.7, state.y + 0.6), -0.8);
+        this.syncEntities(state.entities, 0, state.time);
+        this.lastStatus = state.status;
+        if (this.quality === 'high' && !this.isSoftwareGl) this.composer.render();
+        else this.renderer.render(this.scene, this.camera);
+        return;
+      }
+      if (!this.crashSim) {
+        const metrics = roadMetrics(state.options?.mode ?? 'normal', state.options?.laneCount);
+        const fallbackImpact: CrashImpact = {
+          kind: 'traffic',
+          entityId: null,
+          lateralOffset: 0.5,
+          impactSpeed: Math.max(30, state.speed),
+          playerX: state.x,
+          playerY: state.y,
+          playerVy: state.vy,
+          obstacleX: state.x - 0.5,
+          obstacleY: 0,
+          obstacleZ: -1.8,
+          oncoming: false,
+        };
+        this.crashSim = createCrashSimulation(
+          state.crash ?? fallbackImpact,
+          metrics.guardrailX,
+          (state.seed ^ Math.round(state.distance * 17)) >>> 0,
+        );
+        // Match flying body-panel paint shards to the player's current car paint.
+        const bodyPaint = this.paints[0]?.color;
+        if (bodyPaint) this.crashPaintMat.color.copy(bodyPaint);
+        else this.crashPaintMat.color.set('#e8ebe6');
+        // Detach the struck front wheel from the car mesh when thrown off by impact.
+        if (this.crashSim.detachedWheel === 'WheelFrontL' && this.wheelRig.frontLeft) {
+          this.wheelRig.frontLeft.visible = false;
+        } else if (this.crashSim.detachedWheel === 'WheelFrontR' && this.wheelRig.frontRight) {
+          this.wheelRig.frontRight.visible = false;
+        }
+        this.crashGroup.visible = true;
+      }
+      stepCrashSimulation(this.crashSim, dt);
+      const cs = this.crashSim;
+      this.player.position.set(cs.pos.x, cs.pos.y, cs.pos.z);
+      this.player.rotation.order = 'YXZ';
+      this.player.rotation.set(cs.rot.x, cs.rot.y, cs.rot.z);
+      // Subtle authentic front-end crumple compression and corner skew.
+      const baseScale = this.loadedModel ? 1 : 1.08;
+      this.car.scale.set(
+        baseScale * (1 + cs.crumple * 0.045),
+        baseScale * (1 - cs.crumple * 0.055),
+        baseScale * (1 - cs.crumple * 0.1),
+      );
+      this.car.rotation.z = cs.impactSide * cs.crumple * 0.045;
+      this.car.rotation.x = -cs.crumple * 0.035;
+
+      // Damaged electricals: urgent blinking hazard flashers, sputtering lamps, and impact flash.
+      const crashLight = computeCrashLighting(cs);
+      for (const mat of this.playerBrakes) mat.emissiveIntensity = crashLight.brakeIntensity;
+      for (const mat of this.playerHeads) mat.emissiveIntensity = crashLight.headlightIntensity;
+      for (const mat of this.playerThrusterGlows) mat.emissiveIntensity = 0;
+      for (const flame of this.exhausts) flame.visible = false;
+      this.brakeCoreMesh.visible = crashLight.brakeIntensity > 3;
+      this.brakeCoreMat.opacity = crashLight.brakeIntensity > 3 ? 0.72 : 0;
+      this.brakeFlareMesh.visible = crashLight.brakeIntensity > 1.5;
+      this.brakeFlareMat.opacity = crashLight.hazardsOn ? 0.48 : 0.18;
+      this.brakeRoadMat.opacity = 0;
+      this.brakePointLight.intensity = crashLight.hazardsOn ? 1.8 : 0.3;
+      this.headlightBeams.visible = false;
+      this.turnLeftGroup.visible = crashLight.hazardsOn;
+      this.turnRightGroup.visible = crashLight.hazardsOn;
+      if (this.activeWingRoot.visible) {
+        this.activeWingBlade.visible = true;
+        this.activeWingBlade.position.y = 0.99;
+        this.activeWingBlade.rotation.x = -0.35;
+        this.activeWingBlade.rotation.z = cs.impactSide * 0.12;
+        this.activeWingBrakeMat.emissiveIntensity = crashLight.hazardsOn ? 4.5 : 0.2;
+      }
+
+      this.syncCrashVisuals(cs, crashLight);
+      this.shadow.position.set(cs.pos.x, 0.018, cs.pos.z);
+      const shadowScale = 1 + Math.max(0, cs.pos.y) * 0.1;
+      this.shadow.scale.set(shadowScale, shadowScale, 1);
+      (this.shadow.material as THREE.MeshBasicMaterial).opacity = Math.max(
+        0.12,
+        0.78 - Math.max(0, cs.pos.y) * 0.08,
+      );
+      this.shield.visible = false;
+      this.streaks.visible = false;
+
+      // Cinematic orbiting crash camera with damped trauma shake and Dutch tilt.
+      const camPose = computeCrashCameraPose(cs, this.camera.aspect);
+      const camEase = cs.realTime < 0.08 ? 1 : 1 - Math.exp(-dt * 12);
+      this.camera.position.lerp(
+        this.targetCamera.set(camPose.position.x, camPose.position.y, camPose.position.z),
+        camEase,
+      );
+      this.camera.up.set(Math.sin(camPose.roll), Math.cos(camPose.roll), 0);
+      this.camera.lookAt(camPose.lookAt.x, camPose.lookAt.y, camPose.lookAt.z);
+      this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, camPose.fov, Math.min(1, dt * 8));
+      this.camera.updateProjectionMatrix();
+      this.syncEntities(state.entities, dt, state.time);
+      this.lastStatus = state.status;
+      if (this.quality === 'high' && !this.isSoftwareGl) this.composer.render();
+      else this.renderer.render(this.scene, this.camera);
+      return;
+    }
+
+    this.camera.up.set(0, 1, 0);
+    this.player.rotation.order = 'XYZ';
+    if (this.activeWingBlade) this.activeWingBlade.rotation.z = 0;
     updatePlayerPosition(this.player.position, state, dt);
     this.suspension = stepSuspensionPose(
       this.suspension,
@@ -1606,25 +1771,432 @@ export class GameRenderer {
         this.entityMeshes.set(entity.id, group);
         this.scene.add(group);
       }
-      group.position.set(entity.x, entity.y, entity.z);
+      const hitObstacle =
+        this.crashSim?.obstacle && this.crashSim.obstacle.entityId === entity.id
+          ? this.crashSim.obstacle
+          : null;
+      if (hitObstacle) {
+        group.position.set(
+          entity.x + hitObstacle.offset.x,
+          entity.y + hitObstacle.offset.y,
+          entity.z + hitObstacle.offset.z,
+        );
+      } else {
+        group.position.set(entity.x, entity.y, entity.z);
+      }
       const lights = this.trafficLights.get(group);
       const pose = trafficRoadPose(entity);
       if (lights)
         updateTrafficLights(lights, { signal: pose.signal, braking: entity.braking }, time);
       if (entity.kind === 'traffic') {
-        group.rotation.order = 'XYZ';
-        animateTrafficVehicle(group, time, entity.speed ?? spec.cruiseSpeed, pose.steer);
-        group.rotation.y = pose.heading;
-        group.rotation.z = 0;
-        const targetPitch = entity.braking ? -0.042 : 0;
-        group.rotation.x += (targetPitch - group.rotation.x) * Math.min(1, dt * 8);
+        if (!hitObstacle) {
+          group.rotation.order = 'XYZ';
+          animateTrafficVehicle(group, time, entity.speed ?? spec.cruiseSpeed, pose.steer);
+          group.rotation.y = pose.heading;
+          group.rotation.z = 0;
+          const targetPitch = entity.braking ? -0.042 : 0;
+          group.rotation.x += (targetPitch - group.rotation.x) * Math.min(1, dt * 8);
+        } else {
+          group.rotation.order = 'YXZ';
+          group.rotation.set(
+            hitObstacle.rot.x,
+            pose.heading + hitObstacle.rot.y,
+            hitObstacle.rot.z,
+          );
+        }
       }
       if (entity.kind === 'pickup') {
         group.position.y += Math.sin(this.elapsed * 3 + entity.id) * 0.16;
         group.rotation.y += dt * 1.6;
       }
-      if (entity.kind === 'barrier') animateBarricade(group, time + entity.id * 0.21);
+      if (entity.kind === 'barrier') {
+        animateBarricade(group, time + entity.id * 0.21);
+        if (hitObstacle) group.rotation.set(hitObstacle.rot.x, hitObstacle.rot.y, hitObstacle.rot.z);
+        else group.rotation.set(0, 0, 0);
+      }
       if (entity.kind === 'ramp') animateLaunchRamp(group, time);
+    }
+  }
+
+  private createSmokeTexture(): THREE.Texture {
+    const c = document.createElement('canvas');
+    c.width = c.height = 128;
+    const ctx = c.getContext('2d')!;
+    // Multi-lobed soft radial cloud puff so rising engine smoke looks genuinely volumetric.
+    for (const [cx, cy, r, a] of [
+      [64, 64, 54, 0.82],
+      [46, 54, 38, 0.6],
+      [80, 58, 36, 0.56],
+      [60, 78, 40, 0.58],
+    ]) {
+      const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, r);
+      grad.addColorStop(0, `rgba(46, 48, 54, ${a})`);
+      grad.addColorStop(0.5, `rgba(74, 78, 86, ${a * 0.58})`);
+      grad.addColorStop(1, 'rgba(32, 34, 40, 0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 128, 128);
+    }
+    const tex = new THREE.CanvasTexture(c);
+    this.textures.add(tex);
+    return tex;
+  }
+
+  private createShockwaveTexture(): THREE.Texture {
+    const c = document.createElement('canvas');
+    c.width = c.height = 128;
+    const ctx = c.getContext('2d')!;
+    const grad = ctx.createRadialGradient(64, 64, 18, 64, 64, 62);
+    grad.addColorStop(0, 'rgba(255, 160, 56, 0)');
+    grad.addColorStop(0.52, 'rgba(255, 132, 36, 0.16)');
+    grad.addColorStop(0.74, 'rgba(255, 184, 82, 0.62)');
+    grad.addColorStop(0.88, 'rgba(255, 92, 24, 0.28)');
+    grad.addColorStop(1, 'rgba(255, 48, 8, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 128, 128);
+    const tex = new THREE.CanvasTexture(c);
+    this.textures.add(tex);
+    return tex;
+  }
+
+  private buildCrashEffects() {
+    const group = new THREE.Group();
+
+    // 1. Tight, softly feathered fiery amber impact concussion flash on the tarmac.
+    const shockwaveTex = this.createShockwaveTexture();
+    this.crashTextures.push(shockwaveTex);
+    this.crashShockwaveMat = new THREE.MeshBasicMaterial({
+      color: '#ff9638',
+      map: shockwaveTex,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.crashShockwave = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.15, 1.15),
+      this.crashShockwaveMat,
+    );
+    this.crashShockwave.rotation.x = -Math.PI / 2;
+    group.add(this.crashShockwave);
+
+    // 2. Dynamic fiery impact flash light kept permanently in the scene at intensity 0
+    // so toggling crashGroup visibility never changes NUM_POINT_LIGHTS or triggers shader recompiles.
+    this.crashFlashLight = new THREE.PointLight('#ff8228', 0, 20, 1.5);
+    this.crashFlashLight.position.set(0, 1.5, 0);
+    this.scene.add(this.crashFlashLight);
+    const emberTex = this.createSoftGlowTexture(1.0);
+    this.crashTextures.push(emberTex);
+    this.crashEmberSprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: emberTex,
+        color: '#ff5210',
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }),
+    );
+    this.crashEmberSprite.visible = false;
+    group.add(this.crashEmberSprite);
+
+    // 3. Pre-allocated 3D physical debris pieces (detached wheel, paint panels, carbon, glass, trim).
+    this.crashPaintMat = new THREE.MeshPhysicalMaterial({
+      color: '#e8ebe6',
+      metalness: 0.45,
+      roughness: 0.22,
+      clearcoat: 1,
+      clearcoatRoughness: 0.08,
+    });
+    const carbonMat = new THREE.MeshStandardMaterial({
+      color: '#14171c',
+      metalness: 0.2,
+      roughness: 0.46,
+    });
+    const glassMat = new THREE.MeshPhysicalMaterial({
+      color: '#c8e4f4',
+      metalness: 0.1,
+      roughness: 0.06,
+      transparent: true,
+      opacity: 0.72,
+      side: THREE.DoubleSide,
+    });
+    const trimMat = new THREE.MeshStandardMaterial({
+      color: '#9c1f16',
+      emissive: '#540a05',
+      emissiveIntensity: 0.4,
+      roughness: 0.3,
+    });
+    const panelGeo = new THREE.BoxGeometry(1, 1, 1);
+    const glassGeo = new THREE.OctahedronGeometry(0.65, 0);
+
+    // Detached realistic 3D wheel assembly (index 0).
+    const wheelGroup = new THREE.Group();
+    const tireMesh = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.34, 0.34, 0.27, 20),
+      new THREE.MeshStandardMaterial({
+        color: '#16181a',
+        roughness: 0.9,
+        bumpMap: this.createTireBumpTexture(),
+        bumpScale: 0.015,
+      }),
+    );
+    tireMesh.rotation.z = Math.PI / 2;
+    tireMesh.castShadow = true;
+    wheelGroup.add(tireMesh);
+    const rimMesh = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.22, 0.22, 0.28, 12),
+      new THREE.MeshStandardMaterial({ color: '#cfd4d8', metalness: 0.9, roughness: 0.2 }),
+    );
+    rimMesh.rotation.z = Math.PI / 2;
+    wheelGroup.add(rimMesh);
+    const rotorHub = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.11, 0.11, 0.295, 10),
+      new THREE.MeshStandardMaterial({ color: '#d82218', metalness: 0.6, roughness: 0.3 }),
+    );
+    rotorHub.rotation.z = Math.PI / 2;
+    wheelGroup.add(rotorHub);
+    wheelGroup.visible = false;
+    this.crashDebrisMeshes = [wheelGroup];
+    group.add(wheelGroup);
+
+    for (let i = 1; i < 22; i++) {
+      const mat = i <= 6 ? this.crashPaintMat : i <= 11 ? carbonMat : i <= 17 ? glassMat : trimMat;
+      const geo = i >= 12 && i <= 17 ? glassGeo : panelGeo;
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.castShadow = i <= 11;
+      mesh.visible = false;
+      this.crashDebrisMeshes.push(mesh);
+      group.add(mesh);
+    }
+
+    // 4. 56 razor-thin incandescent amber-orange metallic spark streaks.
+    const sparkGeo = new THREE.BoxGeometry(0.016, 0.016, 0.32);
+    this.crashSparkMeshes = [];
+    for (let i = 0; i < 56; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: '#ff9a2e',
+        transparent: true,
+        opacity: 0.9,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const spark = new THREE.Mesh(sparkGeo, mat);
+      spark.visible = false;
+      this.crashSparkMeshes.push(spark);
+      group.add(spark);
+    }
+
+    // 5. 28 volumetric rising engine smoke sprites.
+    const smokeTex = this.createSmokeTexture();
+    this.crashTextures.push(smokeTex);
+    if (this.tireBumpTexture) this.crashTextures.push(this.tireBumpTexture);
+    this.crashSmokeSprites = [];
+    for (let i = 0; i < 28; i++) {
+      const mat = new THREE.SpriteMaterial({
+        map: smokeTex,
+        color: '#c8cdd6',
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      });
+      const sprite = new THREE.Sprite(mat);
+      sprite.visible = false;
+      this.crashSmokeSprites.push(sprite);
+      group.add(sprite);
+    }
+
+    return group;
+  }
+
+  /** Stage 1: Upload all procedural crash textures (smoke, shockwave, ember, tire bump) to GPU VRAM. */
+  preloadCrashTextures() {
+    if (this.disposed) return;
+    for (const tex of this.crashTextures) this.renderer.initTexture(tex);
+  }
+
+  /** Stage 2: Pre-compile all crash debris, glass, spark, and damaged-electricals shaders. */
+  preloadCrashShaders() {
+    if (this.disposed) return;
+    const toggled: Array<{ obj: THREE.Object3D; prev: boolean }> = [];
+    const show = (obj: THREE.Object3D | undefined) => {
+      if (!obj || obj.visible) return;
+      toggled.push({ obj, prev: obj.visible });
+      obj.visible = true;
+    };
+
+    show(this.crashGroup);
+    show(this.crashShockwave);
+    show(this.crashEmberSprite);
+    for (const obj of this.crashDebrisMeshes) show(obj);
+    for (const mesh of this.crashSparkMeshes) show(mesh);
+    for (const sprite of this.crashSmokeSprites) show(sprite);
+    show(this.brakeCoreMesh);
+    show(this.brakeFlareMesh);
+    show(this.turnLeftGroup);
+    show(this.turnRightGroup);
+    show(this.activeWingRoot);
+    show(this.activeWingBlade);
+
+    // Compile for both the EffectComposer render buffer (High quality) and direct screen output (Performance).
+    const prevTarget = this.renderer.getRenderTarget();
+    try {
+      if (!this.isSoftwareGl) {
+        this.renderer.setRenderTarget(this.composer.readBuffer);
+        this.renderer.compile(this.crashGroup, this.camera, this.scene);
+        this.renderer.compile(this.player, this.camera, this.scene);
+      }
+      this.renderer.setRenderTarget(null);
+      this.renderer.compile(this.crashGroup, this.camera, this.scene);
+      this.renderer.compile(this.player, this.camera, this.scene);
+    } finally {
+      this.renderer.setRenderTarget(prevTarget);
+      for (let i = toggled.length - 1; i >= 0; i--) {
+        toggled[i].obj.visible = toggled[i].prev;
+      }
+    }
+  }
+
+  /**
+   * Stage 3: Execute a tiny 8x8 offscreen warm-up draw so Three.js's WebGLSpriteRenderer
+   * (smoke + ember sprites) and crash geometry VAOs compile & bind before impact ever occurs.
+   */
+  preloadCrashGpuPass() {
+    if (this.disposed) return;
+    const warmTarget = new THREE.WebGLRenderTarget(8, 8);
+    const warmCamera = new THREE.PerspectiveCamera(60, 1, 0.1, 20);
+    warmCamera.position.set(0, 0.8, 5);
+    warmCamera.lookAt(0, 0.5, 0);
+    warmCamera.updateMatrixWorld();
+
+    const toggled: Array<{ obj: THREE.Object3D; prev: boolean }> = [];
+    const show = (obj: THREE.Object3D | undefined) => {
+      if (!obj || obj.visible) return;
+      toggled.push({ obj, prev: obj.visible });
+      obj.visible = true;
+    };
+
+    const smoke0 = this.crashSmokeSprites[0];
+    const spark0 = this.crashSparkMeshes[0];
+    const debris0 = this.crashDebrisMeshes[0];
+    const prevSmokeOpacity = smoke0 ? (smoke0.material as THREE.SpriteMaterial).opacity : 0;
+    const prevEmberOpacity = (this.crashEmberSprite.material as THREE.SpriteMaterial).opacity;
+    const prevShockOpacity = this.crashShockwaveMat.opacity;
+    const prevTarget = this.renderer.getRenderTarget();
+
+    try {
+      show(this.crashGroup);
+      show(this.crashShockwave);
+      show(this.crashEmberSprite);
+      show(smoke0);
+      show(spark0);
+      show(debris0);
+      this.crashShockwaveMat.opacity = 0.5;
+      (this.crashEmberSprite.material as THREE.SpriteMaterial).opacity = 0.5;
+      if (smoke0) (smoke0.material as THREE.SpriteMaterial).opacity = 0.5;
+      this.renderer.setRenderTarget(warmTarget);
+      this.renderer.render(this.scene, warmCamera);
+    } finally {
+      this.renderer.setRenderTarget(prevTarget);
+      this.crashShockwaveMat.opacity = prevShockOpacity;
+      (this.crashEmberSprite.material as THREE.SpriteMaterial).opacity = prevEmberOpacity;
+      if (smoke0) (smoke0.material as THREE.SpriteMaterial).opacity = prevSmokeOpacity;
+      for (let i = toggled.length - 1; i >= 0; i--) {
+        toggled[i].obj.visible = toggled[i].prev;
+      }
+      warmTarget.dispose();
+    }
+  }
+
+  private syncCrashVisuals(
+    cs: CrashSimulation,
+    lighting: ReturnType<typeof computeCrashLighting>,
+  ) {
+    // Tight fiery concussion flash, impact point light, and smoldering under-hood ember glow.
+    this.crashShockwave.visible = lighting.shockwaveOpacity > 0.01;
+    this.crashShockwave.position.set(
+      cs.impact.playerX + cs.impactSide * 0.45,
+      Math.max(0.08, cs.impact.playerY + 0.18),
+      -1.35,
+    );
+    this.crashShockwave.scale.setScalar(lighting.shockwaveScale);
+    this.crashShockwaveMat.opacity = lighting.shockwaveOpacity;
+
+    this.crashFlashLight.intensity = lighting.impactFlashIntensity;
+    this.crashFlashLight.position.set(cs.pos.x, Math.max(0.65, cs.pos.y + 0.6), cs.pos.z - 0.6);
+
+    const noseX = -Math.sin(cs.rot.y) * 1.2;
+    const noseZ = -Math.cos(cs.rot.y) * 1.2;
+    const emberFlicker = 0.55 + Math.sin(cs.realTime * 21) * 0.22 + Math.cos(cs.realTime * 34) * 0.14;
+    this.crashEmberSprite.visible = true;
+    this.crashEmberSprite.position.set(
+      cs.pos.x + noseX,
+      Math.max(0.35, cs.pos.y + 0.45),
+      cs.pos.z + noseZ,
+    );
+    this.crashEmberSprite.scale.setScalar(1.05 + emberFlicker * 0.45);
+    (this.crashEmberSprite.material as THREE.SpriteMaterial).opacity =
+      (cs.realTime < 0.28 ? 0.72 : 0.36) * emberFlicker;
+
+    // Sync 3D physical debris pieces (wheel, paint, carbon, shattered glass, trim).
+    for (let i = 0; i < this.crashDebrisMeshes.length; i++) {
+      const obj = this.crashDebrisMeshes[i];
+      const piece = cs.debris[i];
+      if (!piece || !piece.active || (piece.kind === 'wheel' && !cs.detachedWheel)) {
+        obj.visible = false;
+        continue;
+      }
+      obj.visible = true;
+      obj.position.set(piece.pos.x, piece.pos.y, piece.pos.z);
+      obj.rotation.set(piece.rot.x, piece.rot.y, piece.rot.z);
+      obj.scale.set(piece.scale.x, piece.scale.y, piece.scale.z);
+    }
+
+    // Sync incandescent metallic sparks oriented along velocity streaks.
+    for (let i = 0; i < this.crashSparkMeshes.length; i++) {
+      const mesh = this.crashSparkMeshes[i];
+      const spark = cs.sparks[i];
+      if (!spark || !spark.active) {
+        mesh.visible = false;
+        continue;
+      }
+      const lifeRatio = 1 - spark.age / spark.life;
+      mesh.visible = true;
+      mesh.position.set(spark.pos.x, spark.pos.y, spark.pos.z);
+      const speed = Math.hypot(spark.vel.x, spark.vel.y, spark.vel.z);
+      this.crashTempTarget.set(
+        spark.pos.x + spark.vel.x,
+        spark.pos.y + spark.vel.y,
+        spark.pos.z + spark.vel.z,
+      );
+      mesh.lookAt(this.crashTempTarget);
+      mesh.scale.set(1, 1, THREE.MathUtils.clamp(speed * 0.052, 0.35, 1.55));
+      const mat = mesh.material as THREE.MeshBasicMaterial;
+      mat.opacity = Math.min(0.92, lifeRatio * 1.15);
+      // Hot golden-amber core cooling rapidly into glowing molten orange-red embers.
+      mat.color.setRGB(1, 0.26 + lifeRatio * 0.48, 0.02 + lifeRatio * lifeRatio * 0.16);
+    }
+
+    // Sync rising billowing engine smoke puffs.
+    for (let i = 0; i < this.crashSmokeSprites.length; i++) {
+      const sprite = this.crashSmokeSprites[i];
+      const puff = cs.smoke[i];
+      if (!puff || !puff.active) {
+        sprite.visible = false;
+        continue;
+      }
+      const t = puff.age / puff.life;
+      const fadeIn = Math.min(1, t * 6);
+      const fadeOut = Math.pow(Math.max(0, 1 - t), 1.35);
+      sprite.visible = true;
+      sprite.position.set(puff.pos.x, puff.pos.y, puff.pos.z);
+      sprite.scale.setScalar(puff.scale);
+      const mat = sprite.material as THREE.SpriteMaterial;
+      mat.rotation = puff.rotation;
+      mat.opacity = Math.min(0.88, puff.opacity * 1.3) * fadeIn * fadeOut;
+      // Dark oily engine soot near the hood softening slightly into grey vapour as it rises.
+      const tint = 0.65 + t * 0.35;
+      mat.color.setRGB(tint, tint, tint * 1.04);
     }
   }
 
@@ -1854,6 +2426,7 @@ export class GameRenderer {
     this.tireBumpTexture = null;
     this.ownedRoots.clear();
     this.textures.clear();
+    this.crashTextures = [];
   }
 
   private disposeObjects(
